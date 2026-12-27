@@ -1,0 +1,32 @@
+[package]
+name = "aiostreams-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HTTP server for AIOStreams-RS exposing Stremio, ChillLink, REST API, Builtins, and Proxy endpoints"
+
+[[bin]]
+name = "aiostreams-server"
+path = "src/main.rs"
+
+[dependencies]
+aiostreams-core = { path = "../aiostreams-core" }
+anyhow = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+dotenvy = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+urlencoding = { workspace = true }
+uuid = { workspace = true }
