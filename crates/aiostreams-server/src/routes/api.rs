@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{any, get, head, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -10,12 +10,24 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use aiostreams_core::constants::{service_metadata, AIOSTREAMS_VERSION, SERVICES};
+use aiostreams_core::crypto::{decrypt_string, encrypt_string, IdType};
+use aiostreams_core::debrid::{
+    decode_file_info, decode_store_auth, get_debrid_service, ParsedPlaybackUrl,
+};
 use aiostreams_core::formatter::{Formatter, FormatterContext};
+use aiostreams_core::metadata::{anime_entry_to_json_map, MetadataService};
+use aiostreams_core::play_chain::run_play_chain;
+use aiostreams_core::poster::create_poster_service_from_params;
 use aiostreams_core::presets::PresetManager;
-use aiostreams_core::proxy::BuiltinProxy;
+use aiostreams_core::proxy::{create_proxy, BuiltinProxy};
+use aiostreams_core::sync::{resolve_synced_regex, resolve_synced_sel, SyncResolveResponse};
+use aiostreams_core::templates::TemplateManager;
+use aiostreams_core::transformers::{
+    build_nab_caps_xml, build_nab_search_xml, transform_search_api_streams,
+};
 use aiostreams_core::{
-    Addon, ApiError, ErrorCode, ParsedFile, ParsedStream, PresetRef, StreamServiceInfo,
-    TorrentInfo, UserData, GLOBAL_CONFIG,
+    Addon, AioStreams, AioStreamsOptions, ApiError, ErrorCode, ParsedFile, ParsedStream,
+    PresetRef, StreamProxyConfig, StreamServiceInfo, TorrentInfo, UserData, GLOBAL_CONFIG,
 };
 
 use crate::state::{ApiResponse, AppState, ServerError};
@@ -24,14 +36,38 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status))
-        .route("/user", head(head_user).get(get_user).post(create_user).put(update_user).delete(delete_user))
+        .route(
+            "/user",
+            head(head_user)
+                .get(get_user)
+                .post(create_user)
+                .put(update_user)
+                .delete(delete_user),
+        )
         .route("/user/alias", post(create_alias))
+        .route("/user/encrypt", post(encrypt_user_payload))
+        .route("/user/decrypt", post(decrypt_user_payload))
         .route("/format", post(format_preview))
+        .route("/proxy/public-ip", get(proxy_public_ip))
         .route("/proxy/{token}/{filename}", get(builtin_proxy))
         .route("/proxy/{token}", get(builtin_proxy_no_filename))
-        .route("/catalogs", get(list_catalogs_stub))
-        .route("/templates", get(list_templates_stub))
-        .route("/debrid/check", post(debrid_check_stub))
+        .route("/search", get(search_api_get).post(search_api_post))
+        .route("/catalogs", get(list_catalogs_get).post(list_catalogs_post))
+        .route("/templates", get(list_templates))
+        .route("/posters/{service}", get(poster_redirect))
+        .route("/anime", get(anime_lookup))
+        .route("/sync/resolve", post(sync_resolve))
+        .route("/debrid/check", post(debrid_check))
+        .route(
+            "/debrid/playback/{store_auth}/{fallback_key}/{file_info}/{metadata_id}/{filename}",
+            get(debrid_playback),
+        )
+        .route(
+            "/debrid/playback/{store_auth}/{fallback_key}/{file_info}/{metadata_id}",
+            get(debrid_playback_no_filename),
+        )
+        .route("/torznab", get(torznab_endpoint))
+        .route("/newznab", get(newznab_endpoint))
         .fallback(any(api_not_found))
 }
 
@@ -133,7 +169,7 @@ async fn get_user(
             "Authorization header (Basic) is required",
         )
     })?;
-    let user_data = state.db.get_user(&uuid, &password).await?;
+    let user_data = state.load_effective_user(&uuid, &password).await?;
     Ok(ApiResponse::ok(user_data))
 }
 
@@ -211,6 +247,34 @@ async fn create_alias(
         "Alias created",
         Some(json!({ "alias": req.alias })),
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct CryptoPayloadRequest {
+    data: Value,
+}
+
+async fn encrypt_user_payload(
+    Json(req): Json<CryptoPayloadRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let raw = match req.data {
+        Value::String(s) => s,
+        other => serde_json::to_string(&other)
+            .map_err(|e| ApiError::with_message(ErrorCode::BadRequest, e.to_string()))?,
+    };
+    let encrypted = encrypt_string(&raw, Some(&GLOBAL_CONFIG.secret_key))?;
+    Ok(ApiResponse::ok(json!({ "encrypted": encrypted })))
+}
+
+async fn decrypt_user_payload(
+    Json(req): Json<CryptoPayloadRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let raw = req.data.as_str().ok_or_else(|| {
+        ApiError::with_message(ErrorCode::BadRequest, "data string is required")
+    })?;
+    let decrypted = decrypt_string(raw, Some(&GLOBAL_CONFIG.secret_key))?;
+    let parsed = serde_json::from_str::<Value>(&decrypted).unwrap_or(Value::String(decrypted));
+    Ok(ApiResponse::ok(json!({ "decrypted": parsed })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -314,7 +378,10 @@ async fn format_preview(
         response_headers: None,
         video_hash: None,
         subtitles: None,
-        filename: Some("Sample.Movie.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR.mkv".to_string()),
+        filename: Some(
+            "Sample.Movie.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC-FraMeSToR.mkv"
+                .to_string(),
+        ),
         folder_name: None,
         service: Some(StreamServiceInfo {
             id: "realdebrid".to_string(),
@@ -406,19 +473,504 @@ async fn builtin_proxy(
     }
 
     let body = Body::from_stream(upstream.bytes_stream());
-    builder
-        .body(body)
-        .map_err(|e| ServerError(ApiError::with_message(ErrorCode::InternalServerError, e.to_string())))
+    builder.body(body).map_err(|e| {
+        ServerError(ApiError::with_message(
+            ErrorCode::InternalServerError,
+            e.to_string(),
+        ))
+    })
 }
 
-async fn list_catalogs_stub() -> impl IntoResponse {
-    ApiResponse::ok(json!([]))
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyIpQuery {
+    id: Option<String>,
+    url: Option<String>,
+    credentials: Option<String>,
 }
 
-async fn list_templates_stub() -> impl IntoResponse {
-    ApiResponse::ok(json!([]))
+async fn proxy_public_ip(
+    State(state): State<AppState>,
+    Query(q): Query<ProxyIpQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let cfg = StreamProxyConfig {
+        enabled: Some(true),
+        id: q.id,
+        url: q.url,
+        credentials: q.credentials,
+        ..Default::default()
+    };
+    let proxy = create_proxy(cfg)?;
+    let ip = proxy.get_public_ip(&state.http).await?;
+    Ok(ApiResponse::ok(json!({ "ip": ip })))
 }
 
-async fn debrid_check_stub() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "checked": [] }))
+async fn resolve_user_data_from_inputs(
+    state: &AppState,
+    headers: &HeaderMap,
+    uuid: Option<String>,
+    password: Option<String>,
+    user_data: Option<UserData>,
+) -> Result<UserData, ServerError> {
+    if let Some(ud) = user_data {
+        return Ok(ud);
+    }
+    if let Some((u, p)) = extract_basic_auth(headers) {
+        return state
+            .load_effective_user(&u, &p)
+            .await
+            .map_err(ServerError);
+    }
+    if let (Some(u), Some(p)) = (uuid, password) {
+        return state
+            .load_effective_user(&u, &p)
+            .await
+            .map_err(ServerError);
+    }
+    Err(ServerError(ApiError::with_message(
+        ErrorCode::MissingRequiredFields,
+        "Either userData or uuid+password / Basic auth is required",
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchApiQuery {
+    #[serde(rename = "type")]
+    media_type: String,
+    id: String,
+    uuid: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchApiBody {
+    #[serde(rename = "type")]
+    media_type: String,
+    id: String,
+    uuid: Option<String>,
+    password: Option<String>,
+    user_data: Option<UserData>,
+}
+
+async fn run_search(
+    state: &AppState,
+    user_data: UserData,
+    media_type: &str,
+    id: &str,
+) -> Result<Response, ServerError> {
+    if !GLOBAL_CONFIG.enable_search_api {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::Forbidden,
+            "Search API is disabled on this instance",
+        )));
+    }
+    let mut engine = AioStreams::new(
+        user_data,
+        AioStreamsOptions {
+            skip_failed_addons: true,
+            bypass_manifest_cache: false,
+        },
+    );
+    engine.initialise().await?;
+    let res = engine.get_streams(id, media_type).await?;
+    let payload = transform_search_api_streams(&res, 0);
+    Ok(ApiResponse::ok(payload).into_response())
+}
+
+async fn search_api_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SearchApiQuery>,
+) -> Result<Response, ServerError> {
+    let ud = resolve_user_data_from_inputs(&state, &headers, q.uuid, q.password, None).await?;
+    run_search(&state, ud, &q.media_type, &q.id).await
+}
+
+async fn search_api_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SearchApiBody>,
+) -> Result<Response, ServerError> {
+    let ud = resolve_user_data_from_inputs(
+        &state,
+        &headers,
+        body.uuid,
+        body.password,
+        body.user_data,
+    )
+    .await?;
+    run_search(&state, ud, &body.media_type, &body.id).await
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogsQuery {
+    uuid: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogsBody {
+    uuid: Option<String>,
+    password: Option<String>,
+    user_data: Option<UserData>,
+}
+
+async fn list_catalogs_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CatalogsQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let ud = resolve_user_data_from_inputs(&state, &headers, q.uuid, q.password, None).await?;
+    let mut engine = AioStreams::new(
+        ud,
+        AioStreamsOptions {
+            skip_failed_addons: true,
+            bypass_manifest_cache: false,
+        },
+    );
+    engine.initialise().await?;
+    Ok(ApiResponse::ok(engine.final_catalogs))
+}
+
+async fn list_catalogs_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CatalogsBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let ud = resolve_user_data_from_inputs(
+        &state,
+        &headers,
+        body.uuid,
+        body.password,
+        body.user_data,
+    )
+    .await?;
+    let mut engine = AioStreams::new(
+        ud,
+        AioStreamsOptions {
+            skip_failed_addons: true,
+            bypass_manifest_cache: false,
+        },
+    );
+    engine.initialise().await?;
+    Ok(ApiResponse::ok(engine.final_catalogs))
+}
+
+async fn list_templates(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let templates = TemplateManager::load_all(&state.http).await;
+    Ok(ApiResponse::ok(templates))
+}
+
+async fn poster_redirect(
+    Path(service): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, ServerError> {
+    let id = params.get("id").map(|s| s.as_str()).ok_or_else(|| {
+        ApiError::with_message(ErrorCode::MissingRequiredFields, "id query parameter required")
+    })?;
+    let media_type = params
+        .get("type")
+        .map(|s| s.as_str())
+        .unwrap_or("movie");
+    let api_key = params.get("apiKey").map(|s| s.as_str());
+
+    let svc = create_poster_service_from_params(&service, api_key, &params).ok_or_else(|| {
+        ApiError::with_message(
+            ErrorCode::BadRequest,
+            format!("Invalid poster service or missing apiKey for '{service}'"),
+        )
+    })?;
+    let poster_url = svc.get_poster_url(media_type, id, true).ok_or_else(|| {
+        ApiError::with_message(
+            ErrorCode::NotFound,
+            format!("Could not generate poster URL for {media_type}/{id}"),
+        )
+    })?;
+    Ok(Redirect::permanent(&poster_url).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnimeLookupQuery {
+    id_type: String,
+    id: String,
+}
+
+async fn anime_lookup(
+    State(state): State<AppState>,
+    Query(q): Query<AnimeLookupQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let parsed_type = match q.id_type.to_lowercase().as_str() {
+        "imdb" | "imdb_id" => IdType::ImdbId,
+        "mal" | "mal_id" => IdType::MalId,
+        "anilist" | "anilist_id" => IdType::AnilistId,
+        "kitsu" | "kitsu_id" => IdType::KitsuId,
+        "anidb" | "anidb_id" => IdType::AnidbId,
+        "tvdb" | "thetvdb_id" => IdType::ThetvdbId,
+        "tmdb" | "themoviedb_id" => IdType::ThemoviedbId,
+        "animeplanet" | "anime-planet_id" => IdType::AnimePlanetId,
+        _ => {
+            return Err(ServerError(ApiError::with_message(
+                ErrorCode::BadRequest,
+                format!("Unsupported idType: {}", q.id_type),
+            )))
+        }
+    };
+    let svc = MetadataService::new(
+        state.http.clone(),
+        GLOBAL_CONFIG.tmdb_api_key.clone(),
+        GLOBAL_CONFIG.tmdb_access_token.clone(),
+    );
+    let entry = svc.lookup_anime_entry(parsed_type, &q.id).await;
+    let mappings = entry.as_ref().map(anime_entry_to_json_map);
+    Ok(ApiResponse::ok(json!({
+        "entry": entry,
+        "mappings": mappings,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncResolveRequest {
+    urls: Vec<String>,
+    #[serde(rename = "type")]
+    sync_type: Option<String>,
+}
+
+async fn sync_resolve(
+    State(state): State<AppState>,
+    Json(req): Json<SyncResolveRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let mode = req.sync_type.as_deref().unwrap_or("regex");
+    let resp = if mode == "sel" || mode == "streamExpression" {
+        let (expressions, errors) = resolve_synced_sel(&state.http, &req.urls).await;
+        SyncResolveResponse {
+            patterns: None,
+            expressions: Some(expressions),
+            errors: if errors.is_empty() { None } else { Some(errors) },
+        }
+    } else {
+        let (patterns, errors) = resolve_synced_regex(&state.http, &req.urls).await;
+        SyncResolveResponse {
+            patterns: Some(patterns),
+            expressions: None,
+            errors: if errors.is_empty() { None } else { Some(errors) },
+        }
+    };
+    Ok(ApiResponse::ok(resp))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DebridCheckRequest {
+    service: String,
+    api_key: String,
+    hashes: Vec<String>,
+}
+
+async fn debrid_check(
+    State(state): State<AppState>,
+    Json(req): Json<DebridCheckRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let svc = get_debrid_service(
+        &req.service,
+        req.api_key,
+        state.http.clone(),
+        GLOBAL_CONFIG.stremthru_url.clone(),
+    )
+    .ok_or_else(|| {
+        ApiError::with_message(
+            ErrorCode::BadRequest,
+            format!("Unsupported debrid service '{}'", req.service),
+        )
+    })?;
+    let map = svc.check_magnets(&req.hashes).await?;
+    let checked: Vec<Value> = req
+        .hashes
+        .iter()
+        .map(|h| {
+            let entry = map.get(&h.to_lowercase());
+            json!({
+                "hash": h.to_lowercase(),
+                "cached": entry.map(|e| e.cached).unwrap_or(false),
+                "files": entry.map(|e| &e.files),
+            })
+        })
+        .collect();
+    Ok(ApiResponse::ok(json!({ "checked": checked })))
+}
+
+async fn debrid_playback_no_filename(
+    state: State<AppState>,
+    Path((store_auth, fallback_key, file_info, metadata_id)): Path<(
+        String,
+        String,
+        String,
+        String,
+    )>,
+) -> Result<Response, ServerError> {
+    debrid_playback(
+        state,
+        Path((
+            store_auth,
+            fallback_key,
+            file_info,
+            metadata_id,
+            "video.mkv".to_string(),
+        )),
+    )
+    .await
+}
+
+async fn debrid_playback(
+    State(state): State<AppState>,
+    Path((store_auth_enc, fallback_key_enc, file_info_enc, metadata_id, filename)): Path<(
+        String,
+        String,
+        String,
+        String,
+        String,
+    )>,
+) -> Result<Response, ServerError> {
+    let store_auth = decode_store_auth(&store_auth_enc)?;
+    let file_info = decode_file_info(&file_info_enc)?;
+    let fallback_key = if fallback_key_enc.is_empty() || fallback_key_enc == "none" {
+        None
+    } else {
+        Some(fallback_key_enc)
+    };
+
+    let parsed = ParsedPlaybackUrl {
+        store_auth,
+        fallback_key,
+        file_info,
+        metadata_id,
+        filename,
+    };
+
+    let target_url = run_play_chain(
+        &state.http,
+        &parsed,
+        GLOBAL_CONFIG.stremthru_url.clone(),
+        false,
+    )
+    .await?;
+
+    Ok(Redirect::temporary(&target_url).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct NabQuery {
+    t: Option<String>,
+    q: Option<String>,
+    imdbid: Option<String>,
+    season: Option<String>,
+    ep: Option<String>,
+    uuid: Option<String>,
+    password: Option<String>,
+    apikey: Option<String>,
+}
+
+async fn torznab_endpoint(
+    state: State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NabQuery>,
+) -> Result<Response, ServerError> {
+    nab_handler(state, headers, q, false).await
+}
+
+async fn newznab_endpoint(
+    state: State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NabQuery>,
+) -> Result<Response, ServerError> {
+    nab_handler(state, headers, q, true).await
+}
+
+async fn nab_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    q: NabQuery,
+    is_newznab: bool,
+) -> Result<Response, ServerError> {
+    let mode = q.t.as_deref().unwrap_or("caps");
+    if mode == "caps" {
+        let xml = build_nab_caps_xml(is_newznab);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+            .body(Body::from(xml))
+            .map_err(|e| {
+                ServerError(ApiError::with_message(
+                    ErrorCode::InternalServerError,
+                    e.to_string(),
+                ))
+            });
+    }
+
+    let (uuid, pass) = match (q.uuid, q.password.or(q.apikey)) {
+        (Some(u), Some(p)) => (u, p),
+        _ => extract_basic_auth(&headers).ok_or_else(|| {
+            ApiError::with_message(
+                ErrorCode::Unauthorized,
+                "Provide uuid + password/apikey or Basic auth",
+            )
+        })?,
+    };
+    let ud = state.load_effective_user(&uuid, &pass).await?;
+    let mut engine = AioStreams::new(
+        ud,
+        AioStreamsOptions {
+            skip_failed_addons: true,
+            bypass_manifest_cache: false,
+        },
+    );
+    engine.initialise().await?;
+
+    let media_type = match mode {
+        "movie" => "movie",
+        "tvsearch" => "series",
+        _ => {
+            if q.season.is_some() || q.ep.is_some() {
+                "series"
+            } else {
+                "movie"
+            }
+        }
+    };
+    let raw_id = if let Some(ref imdb) = q.imdbid {
+        let normalized = if imdb.starts_with("tt") {
+            imdb.clone()
+        } else {
+            format!("tt{imdb}")
+        };
+        if let (Some(s), Some(e)) = (&q.season, &q.ep) {
+            format!("{normalized}:{s}:{e}")
+        } else {
+            normalized
+        }
+    } else if let Some(ref text) = q.q {
+        text.clone()
+    } else {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::MissingRequiredFields,
+            "imdbid or q parameter required",
+        )));
+    };
+
+    let res = engine.get_streams(&raw_id, media_type).await?;
+    let xml = build_nab_search_xml(&res.data.streams, is_newznab, &GLOBAL_CONFIG.base_url);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+        .body(Body::from(xml))
+        .map_err(|e| {
+            ServerError(ApiError::with_message(
+                ErrorCode::InternalServerError,
+                e.to_string(),
+            ))
+        })
 }

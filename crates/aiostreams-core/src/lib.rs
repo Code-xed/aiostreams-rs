@@ -1,3 +1,4 @@
+pub mod builtins;
 pub mod cache;
 pub mod config;
 pub mod constants;
@@ -7,11 +8,17 @@ pub mod debrid;
 pub mod engine;
 pub mod error;
 pub mod formatter;
+pub mod metadata;
 pub mod models;
 pub mod parser;
+pub mod play_chain;
+pub mod poster;
 pub mod presets;
 pub mod proxy;
+pub mod seadex;
 pub mod streams;
+pub mod sync;
+pub mod templates;
 pub mod transformers;
 pub mod wrapper;
 

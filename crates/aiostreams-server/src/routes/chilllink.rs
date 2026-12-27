@@ -20,7 +20,7 @@ async fn manifest(
     State(state): State<AppState>,
     Path((uuid, encrypted_password)): Path<(String, String)>,
 ) -> Result<Json<ChillLinkManifest>, ServerError> {
-    let user_data = state.db.get_user(&uuid, &encrypted_password).await?;
+    let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     Ok(Json(ChillLinkManifest {
         id: format!("{}.{}", GLOBAL_CONFIG.addon_id, user_data.scope_id_suffix()),
         name: user_data
@@ -39,7 +39,7 @@ async fn streams(
     Path((uuid, encrypted_password, media_type, id_json)): Path<(String, String, String, String)>,
 ) -> Result<Json<ChillLinkStreamsResponse>, ServerError> {
     let id = id_json.trim_end_matches(".json");
-    let user_data = state.db.get_user(&uuid, &encrypted_password).await?;
+    let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let resp = engine.get_streams(id, &media_type).await?;

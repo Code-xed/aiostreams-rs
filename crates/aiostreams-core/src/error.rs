@@ -24,6 +24,7 @@ pub enum ErrorCode {
     MethodNotAllowed,
     RateLimitExceeded,
     BadRequest,
+    NotFound,
     Unauthorized,
     Forbidden,
 }
@@ -43,6 +44,7 @@ impl ErrorCode {
             | Self::BadRequest => 400,
             Self::AddonPasswordInvalid | Self::Unauthorized => 401,
             Self::Forbidden => 403,
+            Self::NotFound => 404,
             Self::MethodNotAllowed => 405,
             Self::UserAlreadyExists => 409,
             Self::RateLimitExceeded => 429,
@@ -75,6 +77,7 @@ impl ErrorCode {
             Self::MethodNotAllowed => "Method not allowed",
             Self::RateLimitExceeded => "Too many requests from this IP, please try again later.",
             Self::BadRequest => "Bad request",
+            Self::NotFound => "Not found",
             Self::Unauthorized => "Unauthorized",
             Self::Forbidden => "Forbidden",
         }

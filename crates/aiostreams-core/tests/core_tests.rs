@@ -424,3 +424,307 @@ async fn test_sqlite_user_lifecycle() {
         .expect("delete");
     assert!(!db.check_user_exists(&creds.uuid).await.expect("exists"));
 }
+
+#[test]
+fn test_nab_xml_parsing() {
+    use aiostreams_core::builtins::parse_nab_xml;
+
+    let torznab_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Inception.2010.2160p.REMUX.mkv</title>
+      <torznab:attr name="infohash" value="ABCDEF1234567890ABCDEF1234567890ABCDEF12" />
+      <torznab:attr name="seeders" value="88" />
+      <torznab:attr name="size" value="52000000000" />
+    </item>
+  </channel>
+</rss>"#;
+    let items = parse_nab_xml(torznab_xml, false);
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].info_hash.as_deref(),
+        Some("abcdef1234567890abcdef1234567890abcdef12")
+    );
+    assert_eq!(items[0].seeders, Some(88));
+    assert_eq!(items[0].size, Some(52_000_000_000));
+
+    let newznab_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+  <channel>
+    <item>
+      <title>Inception.2010.1080p.WEB-DL</title>
+      <enclosure url="https://nzb.example.com/get/123.nzb" length="8500000000" type="application/x-nzb" />
+      <newznab:attr name="size" value="8500000000" />
+    </item>
+  </channel>
+</rss>"#;
+    let nzb_items = parse_nab_xml(newznab_xml, true);
+    assert_eq!(nzb_items.len(), 1);
+    assert_eq!(
+        nzb_items[0].nzb_url.as_deref(),
+        Some("https://nzb.example.com/get/123.nzb")
+    );
+    assert_eq!(nzb_items[0].size, Some(8_500_000_000));
+}
+
+#[test]
+fn test_poster_services_and_catalog_rewrite() {
+    use aiostreams_core::models::MetaPreview;
+    use aiostreams_core::poster::{apply_poster_to_catalog, create_poster_service_from_params};
+
+    let params = HashMap::new();
+    let rpdb = create_poster_service_from_params("rpdb", Some("t0-free-rpdb"), &params)
+        .expect("rpdb poster service");
+    assert_eq!(
+        rpdb.get_poster_url("movie", "tt1375666", false).as_deref(),
+        Some("https://api.ratingposterdb.com/t0-free-rpdb/imdb/poster-default/tt1375666.jpg")
+    );
+
+    let custom = create_poster_service_from_params("custom", Some("https://posters.local"), &params)
+        .expect("custom poster");
+    assert!(custom
+        .get_poster_url("movie", "tt1375666", true)
+        .unwrap()
+        .contains("posters.local"));
+
+    let mut metas = vec![MetaPreview {
+        id: "tt1375666".to_string(),
+        media_type: "movie".to_string(),
+        name: "Inception".to_string(),
+        poster: Some("https://orig.example.com/poster.jpg".to_string()),
+        poster_shape: None,
+        background: None,
+        logo: None,
+        description: None,
+        release_info: None,
+        imdb_rating: None,
+        genres: None,
+        extra: HashMap::new(),
+    }];
+    let ud = UserData {
+        rpdb_api_key: Some("my-rpdb-key".to_string()),
+        poster_service: Some("rpdb".to_string()),
+        ..Default::default()
+    };
+    apply_poster_to_catalog(&mut metas, &ud);
+    assert!(metas[0].poster.as_deref().unwrap().contains("my-rpdb-key"));
+}
+
+#[tokio::test]
+async fn test_templates_load_all() {
+    use aiostreams_core::templates::TemplateManager;
+
+    let http = reqwest::Client::new();
+    let templates = TemplateManager::load_all(&http).await;
+    assert!(
+        !templates.is_empty(),
+        "embedded debrid-starter template should load"
+    );
+    assert!(templates[0].metadata.id.contains("debrid") || !templates[0].metadata.name.is_empty());
+}
+
+#[test]
+fn test_merge_configs_parent_inheritance() {
+    use aiostreams_core::sync::merge_configs;
+
+    let parent = UserData {
+        addon_name: Some("Parent AIO".to_string()),
+        excluded_keywords: Some(vec!["CAM".to_string(), "TS".to_string()]),
+        enable_seadex: Some(true),
+        ..Default::default()
+    };
+    let child = UserData {
+        addon_name: Some("Child AIO".to_string()),
+        excluded_keywords: Some(vec!["HDCAM".to_string()]),
+        ..Default::default()
+    };
+    let merged = merge_configs(&parent, &child);
+    assert_eq!(merged.addon_name.as_deref(), Some("Child AIO"));
+    assert_eq!(merged.enable_seadex, Some(true));
+    let kw = merged.excluded_keywords.unwrap();
+    assert!(kw.contains(&"CAM".to_string()));
+    assert!(kw.contains(&"HDCAM".to_string()));
+}
+
+#[test]
+fn test_playback_url_and_play_chain() {
+    use aiostreams_core::debrid::{
+        decode_fallback_key, generate_playback_url, parse_playback_url, FileInfo,
+        PlaybackUrlRequest, StoreAuth,
+    };
+    use aiostreams_core::models::FailoverConfig;
+    use aiostreams_core::play_chain::build_play_chain;
+
+    let mut creds_rd = HashMap::new();
+    creds_rd.insert("apiKey".to_string(), "rd-secret-key".to_string());
+    let auth_rd = StoreAuth {
+        id: "realdebrid".to_string(),
+        credentials: creds_rd,
+    };
+
+    let mut creds_tb = HashMap::new();
+    creds_tb.insert("apiKey".to_string(), "tb-secret-key".to_string());
+    let auth_tb = StoreAuth {
+        id: "torbox".to_string(),
+        credentials: creds_tb,
+    };
+
+    let file_info = FileInfo::Torrent {
+        hash: "1111222233334444555566667777888899990000".to_string(),
+        magnet: None,
+        private_torrent: None,
+        index: Some(0),
+        filename: Some("Movie.2160p.mkv".to_string()),
+        size: Some(10_000_000_000),
+        sources: Vec::new(),
+    };
+
+    let url1 = generate_playback_url(PlaybackUrlRequest {
+        base_url: Some("http://localhost:3000"),
+        store_auth: &auth_rd,
+        fallback_key: None,
+        file_info: &file_info,
+        metadata_id: "tt1375666",
+        filename: Some("Movie.2160p.mkv"),
+    })
+    .expect("generate playback url1");
+
+    let parsed = parse_playback_url(&url1).expect("parse playback url");
+    assert_eq!(parsed.store_auth.id, "realdebrid");
+    assert_eq!(
+        parsed.store_auth.credentials.get("apiKey").map(String::as_str),
+        Some("rd-secret-key")
+    );
+    assert_eq!(parsed.metadata_id, "tt1375666");
+
+    let url2 = generate_playback_url(PlaybackUrlRequest {
+        base_url: Some("http://localhost:3000"),
+        store_auth: &auth_tb,
+        fallback_key: None,
+        file_info: &file_info,
+        metadata_id: "tt1375666",
+        filename: Some("Movie.2160p.mkv"),
+    })
+    .expect("generate playback url2");
+
+    let mut s1 = make_stream(
+        "s1",
+        "torrentio",
+        "Movie.2160p.mkv",
+        "2160p",
+        "BluRay",
+        10_000_000_000,
+        Some(("realdebrid", true)),
+        Some("1111222233334444555566667777888899990000"),
+    );
+    s1.url = Some(url1);
+    s1.release_key = Some("rel1".to_string());
+
+    let mut s2 = make_stream(
+        "s2",
+        "comet",
+        "Movie.2160p.mkv",
+        "2160p",
+        "BluRay",
+        10_000_000_000,
+        Some(("torbox", true)),
+        Some("1111222233334444555566667777888899990000"),
+    );
+    s2.url = Some(url2);
+    s2.release_key = Some("rel1".to_string());
+
+    let mut streams = vec![s1, s2];
+    let ud = UserData {
+        failover: Some(FailoverConfig {
+            enabled: Some(true),
+            count: Some(2),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    build_play_chain(&mut streams, &ud);
+    assert!(streams[0].failover_variants.as_ref().map(|v| v.len()).unwrap_or(0) == 1);
+    let reparsed = parse_playback_url(streams[0].url.as_deref().unwrap()).unwrap();
+    let fb_key = reparsed.fallback_key.expect("fallback key injected");
+    let decoded_fb = decode_fallback_key(&fb_key).expect("decode fallback");
+    assert_eq!(decoded_fb.len(), 1);
+    assert_eq!(decoded_fb[0].store_auth.id, "torbox");
+}
+
+#[test]
+fn test_nab_and_search_api_transformers() {
+    use aiostreams_core::models::AioStreamsResponse;
+    use aiostreams_core::transformers::{
+        build_nab_caps_xml, build_nab_search_xml, transform_search_api_streams, StreamsDataPayload,
+    };
+
+    let caps = build_nab_caps_xml(false);
+    assert!(caps.contains("<caps>"));
+    assert!(caps.contains("tv-search"));
+
+    let mut s = make_stream(
+        "n1",
+        "knaben",
+        "Dune.2021.1080p.WEB-DL.mkv",
+        "1080p",
+        "WEB-DL",
+        4_000_000_000,
+        Some(("realdebrid", true)),
+        Some("aaaa1111bbbb2222cccc3333dddd4444eeee5555"),
+    );
+    s.url = Some("https://cdn.example.com/dune.mkv".to_string());
+
+    let xml = build_nab_search_xml(&[s.clone()], false, "http://localhost:3000");
+    assert!(xml.contains("<torznab:attr name=\"infohash\""));
+    assert!(xml.contains("Dune.2021.1080p.WEB-DL.mkv"));
+
+    let resp = AioStreamsResponse {
+        success: true,
+        data: StreamsDataPayload {
+            streams: vec![s],
+            statistics: Vec::new(),
+        },
+        errors: Vec::new(),
+    };
+    let search_res = transform_search_api_streams(&resp, 2);
+    assert_eq!(search_res.results.len(), 1);
+    assert_eq!(search_res.filtered, 2);
+}
+
+#[test]
+fn test_digital_release_filter() {
+    use aiostreams_core::models::{DigitalReleaseFilter, ExtendedMetadata};
+
+    let ud = UserData {
+        digital_release_filter: Some(DigitalReleaseFilter {
+            enabled: Some(true),
+            tolerance: Some(2),
+            check_result_age: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut ctx = StreamContext::new("tt9999999", "movie", &ud);
+    ctx.metadata = Some(ExtendedMetadata {
+        title: Some("Future Film".to_string()),
+        days_since_release: Some(-10),
+        ..Default::default()
+    });
+
+    let stream = make_stream(
+        "f1",
+        "torrentio",
+        "Future.Film.2026.1080p.mkv",
+        "1080p",
+        "WEB-DL",
+        2_000_000_000,
+        None,
+        None,
+    );
+    let filterer = StreamFilterer::new(ud);
+    assert!(filterer.filter(vec![stream.clone()], &ctx).is_empty());
+
+    ctx.metadata.as_mut().unwrap().days_since_release = Some(-1); // within tolerance of 2 days
+    assert_eq!(filterer.filter(vec![stream], &ctx).len(), 1);
+}

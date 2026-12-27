@@ -3,19 +3,31 @@ use axum::http::HeaderMap;
 use axum::routing::get;
 use axum::{Json, Router};
 
-use aiostreams_core::constants::{AIOSTREAMS_VERSION, INTERNAL_SECRET_HEADER};
-use aiostreams_core::presets::PresetManager;
-use aiostreams_core::{
-    ApiError, ErrorCode, Manifest, ManifestBehaviorHints, ManifestResource, StreamResponse,
-    StrictManifestResource, GLOBAL_CONFIG,
+use aiostreams_core::builtins::{
+    build_builtin_manifest, decode_builtin_config, fetch_builtin_streams, normalize_builtin_slug,
+    BuiltinAddonConfig,
 };
+use aiostreams_core::constants::INTERNAL_SECRET_HEADER;
+use aiostreams_core::presets::PresetManager;
+use aiostreams_core::{ApiError, ErrorCode, Manifest, StreamResponse, GLOBAL_CONFIG};
 
 use crate::state::{AppState, ServerError};
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/{name}/manifest.json", get(builtin_manifest))
-        .route("/{name}/stream/{media_type}/{id_json}", get(builtin_stream))
+        .route("/{name}/manifest.json", get(builtin_manifest_simple))
+        .route(
+            "/{name}/stream/{media_type}/{id_json}",
+            get(builtin_stream_simple),
+        )
+        .route(
+            "/{name}/{encoded_config}/manifest.json",
+            get(builtin_manifest_configured),
+        )
+        .route(
+            "/{name}/{encoded_config}/stream/{media_type}/{id_json}",
+            get(builtin_stream_configured),
+        )
 }
 
 fn check_internal_secret(headers: &HeaderMap) -> Result<(), ServerError> {
@@ -31,50 +43,8 @@ fn check_internal_secret(headers: &HeaderMap) -> Result<(), ServerError> {
     Ok(())
 }
 
-async fn builtin_manifest(
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Result<Json<Manifest>, ServerError> {
-    check_internal_secret(&headers)?;
-    let preset_id = match name.as_str() {
-        "easynews" => "easynews-search",
-        other => other,
-    };
-    let meta = PresetManager::get(preset_id).ok_or_else(|| {
-        ApiError::with_message(ErrorCode::BadRequest, format!("Unknown builtin '{name}'"))
-    })?;
-
-    Ok(Json(Manifest {
-        id: format!("com.aiostreams.rs.builtin.{name}"),
-        name: meta.name.to_string(),
-        description: Some(meta.description.to_string()),
-        version: AIOSTREAMS_VERSION.to_string(),
-        types: vec!["movie".to_string(), "series".to_string()],
-        id_prefixes: Some(vec!["tt".to_string(), "kitsu:".to_string(), "mal:".to_string()]),
-        resources: vec![ManifestResource::Detailed(StrictManifestResource {
-            name: "stream".to_string(),
-            types: vec!["movie".to_string(), "series".to_string()],
-            id_prefixes: None,
-        })],
-        catalogs: Vec::new(),
-        addon_catalogs: None,
-        background: None,
-        logo: None,
-        contact_email: None,
-        behavior_hints: Some(ManifestBehaviorHints {
-            configurable: Some(false),
-            ..Default::default()
-        }),
-    }))
-}
-
-async fn builtin_stream(
-    State(_state): State<AppState>,
-    headers: HeaderMap,
-    Path((name, _media_type, _id_json)): Path<(String, String, String)>,
-) -> Result<Json<StreamResponse>, ServerError> {
-    check_internal_secret(&headers)?;
-    let preset_id = match name.as_str() {
+fn ensure_builtin_exists(name: &str) -> Result<(), ServerError> {
+    let preset_id = match normalize_builtin_slug(name) {
         "easynews" => "easynews-search",
         other => other,
     };
@@ -84,7 +54,67 @@ async fn builtin_stream(
             format!("Unknown builtin '{name}'"),
         )));
     }
-    Ok(Json(StreamResponse {
-        streams: Vec::new(),
-    }))
+    Ok(())
+}
+
+async fn builtin_manifest_simple(
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Manifest>, ServerError> {
+    check_internal_secret(&headers)?;
+    ensure_builtin_exists(&name)?;
+    Ok(Json(build_builtin_manifest(
+        &name,
+        &BuiltinAddonConfig::default(),
+    )))
+}
+
+async fn builtin_manifest_configured(
+    headers: HeaderMap,
+    Path((name, encoded_config)): Path<(String, String)>,
+) -> Result<Json<Manifest>, ServerError> {
+    check_internal_secret(&headers)?;
+    ensure_builtin_exists(&name)?;
+    let cfg = decode_builtin_config(&encoded_config);
+    Ok(Json(build_builtin_manifest(&name, &cfg)))
+}
+
+async fn builtin_stream_simple(
+    state: State<AppState>,
+    headers: HeaderMap,
+    Path((name, media_type, id_json)): Path<(String, String, String)>,
+) -> Result<Json<StreamResponse>, ServerError> {
+    builtin_stream_inner(
+        state,
+        headers,
+        name,
+        BuiltinAddonConfig::default(),
+        media_type,
+        id_json,
+    )
+    .await
+}
+
+async fn builtin_stream_configured(
+    state: State<AppState>,
+    headers: HeaderMap,
+    Path((name, encoded_config, media_type, id_json)): Path<(String, String, String, String)>,
+) -> Result<Json<StreamResponse>, ServerError> {
+    let cfg = decode_builtin_config(&encoded_config);
+    builtin_stream_inner(state, headers, name, cfg, media_type, id_json).await
+}
+
+async fn builtin_stream_inner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    name: String,
+    cfg: BuiltinAddonConfig,
+    media_type: String,
+    id_json: String,
+) -> Result<Json<StreamResponse>, ServerError> {
+    check_internal_secret(&headers)?;
+    ensure_builtin_exists(&name)?;
+    let raw_id = id_json.strip_suffix(".json").unwrap_or(&id_json);
+    let streams = fetch_builtin_streams(&state.http, &name, &cfg, &media_type, raw_id).await?;
+    Ok(Json(StreamResponse { streams }))
 }

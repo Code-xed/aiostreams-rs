@@ -84,7 +84,7 @@ async fn auth_manifest(
     State(state): State<AppState>,
     Path((uuid, encrypted_password)): Path<(String, String)>,
 ) -> Result<Json<Manifest>, ServerError> {
-    let user_data = state.db.get_user(&uuid, &encrypted_password).await?;
+    let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     let mut engine = AioStreams::new(
         user_data.clone(),
         AioStreamsOptions {
@@ -177,7 +177,7 @@ async fn auth_stream(
     Path((uuid, encrypted_password, media_type, id_json)): Path<(String, String, String, String)>,
 ) -> Result<Json<aiostreams_core::AioStreamResponse>, ServerError> {
     let id = id_json.trim_end_matches(".json");
-    let user_data = state.db.get_user(&uuid, &encrypted_password).await?;
+    let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     let transformer = StremioTransformer::new(user_data.clone());
 
     let provide_stream_data = match GLOBAL_CONFIG.provide_stream_data {
@@ -231,7 +231,7 @@ async fn auth_catalog_simple(
     State(state): State<AppState>,
     Path((uuid, encrypted_password, media_type, id_or_extras)): Path<(String, String, String, String)>,
 ) -> Result<Json<CatalogResponse>, ServerError> {
-    let user_data = state.db.get_user(&uuid, &encrypted_password).await?;
+    let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let id = id_or_extras.trim_end_matches(".json");
@@ -249,7 +249,7 @@ async fn auth_catalog_extras(
         String,
     )>,
 ) -> Result<Json<CatalogResponse>, ServerError> {
-    let user_data = state.db.get_user(&uuid, &encrypted_password).await?;
+    let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let extras = extras_json.trim_end_matches(".json");
@@ -261,7 +261,7 @@ async fn auth_meta(
     State(state): State<AppState>,
     Path((uuid, encrypted_password, media_type, id_json)): Path<(String, String, String, String)>,
 ) -> Result<Json<MetaResponse>, ServerError> {
-    let user_data = state.db.get_user(&uuid, &encrypted_password).await?;
+    let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let id = id_json.trim_end_matches(".json");
@@ -273,7 +273,7 @@ async fn auth_subtitles_simple(
     State(state): State<AppState>,
     Path((uuid, encrypted_password, media_type, id_or_extras)): Path<(String, String, String, String)>,
 ) -> Result<Json<SubtitleResponse>, ServerError> {
-    let user_data = state.db.get_user(&uuid, &encrypted_password).await?;
+    let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let id = id_or_extras.trim_end_matches(".json");
@@ -291,7 +291,7 @@ async fn auth_subtitles_extras(
         String,
     )>,
 ) -> Result<Json<SubtitleResponse>, ServerError> {
-    let user_data = state.db.get_user(&uuid, &encrypted_password).await?;
+    let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let extras = extras_json.trim_end_matches(".json");
@@ -303,7 +303,7 @@ async fn auth_addon_catalog(
     State(state): State<AppState>,
     Path((uuid, encrypted_password, media_type, id_json)): Path<(String, String, String, String)>,
 ) -> Result<Json<aiostreams_core::AddonCatalogResponse>, ServerError> {
-    let user_data = state.db.get_user(&uuid, &encrypted_password).await?;
+    let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let id = id_json.trim_end_matches(".json");

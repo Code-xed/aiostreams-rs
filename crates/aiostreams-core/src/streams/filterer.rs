@@ -461,6 +461,52 @@ impl StreamFilterer {
             }
         }
 
+        // Digital release filter
+        if let Some(ref drf) = self.user_data.digital_release_filter {
+            if drf.enabled == Some(true) {
+                let req_match = drf
+                    .request_types
+                    .as_ref()
+                    .map(|rts| rts.is_empty() || rts.iter().any(|t| t == &ctx.query_type || t == &ctx.media_type))
+                    .unwrap_or(true);
+                let addon_match = drf
+                    .addons
+                    .as_ref()
+                    .map(|ads| {
+                        ads.is_empty()
+                            || ads.iter().any(|a| {
+                                a == &stream.addon.preset.preset_type
+                                    || a == &stream.addon.preset.id
+                                    || a == &stream.addon.name
+                            })
+                    })
+                    .unwrap_or(true);
+
+                if req_match && addon_match {
+                    if let Some(days) = ctx.metadata.as_ref().and_then(|m| m.days_since_release) {
+                        let tolerance = drf.tolerance.unwrap_or(0);
+                        if days + tolerance < 0 {
+                            return Some((
+                                "digitalReleaseFilter",
+                                format!("Unreleased ({}d until digital release)", -days),
+                            ));
+                        }
+                        if drf.check_result_age == Some(true) && days >= 0 {
+                            if let Some(age_hours) = stream.age {
+                                let max_age_hours = ((days + tolerance) as f64) * 24.0;
+                                if max_age_hours >= 0.0 && age_hours > max_age_hours {
+                                    return Some((
+                                        "digitalReleaseFilter",
+                                        format!("Result older than digital release ({age_hours:.0}h > {max_age_hours:.0}h)"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         None
     }
 }

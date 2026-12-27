@@ -9,17 +9,22 @@ use crate::crypto::{get_simple_text_hash, IdParser};
 use crate::debrid::resolve_service_wrapped_streams;
 use crate::error::ApiError;
 use crate::formatter::FormatterContext;
+use crate::metadata::MetadataService;
 use crate::models::{
     Addon, AddonCatalog, AddonCatalogDefinition, AioStreamsError, AioStreamsResponse, Manifest,
     ManifestCatalog, ManifestResource, Meta, MetaPreview, ParsedStream, PipelineTimings, StatEntry,
     StreamContext, StrictManifestResource, Subtitle, UserData,
 };
+use crate::play_chain::build_play_chain;
+use crate::poster::{apply_poster_to_catalog, apply_poster_to_meta};
 use crate::presets::PresetManager;
 use crate::proxy::create_proxy;
+use crate::seadex::SeaDexDataset;
 use crate::streams::{
     Proxifier, StreamDeduplicator, StreamFetcher, StreamFilterer, StreamLimiter, StreamPrecomputer,
     StreamSorter,
 };
+use crate::sync::{resolve_synced_regex, resolve_synced_sel};
 use crate::transformers::StreamsDataPayload;
 use crate::wrapper::AddonWrapper;
 
@@ -149,8 +154,61 @@ impl AioStreams {
         }
 
         self.build_resources();
+        self.resolve_synced_rules().await;
         self.initialised = true;
         Ok(())
+    }
+
+    async fn resolve_synced_rules(&mut self) {
+        if let Some(ref urls) = self.user_data.synced_excluded_regex_urls.clone() {
+            let (pats, _) = resolve_synced_regex(&self.http, urls).await;
+            let dst = self.user_data.excluded_regex_patterns.get_or_insert_with(Vec::new);
+            dst.extend(pats.into_iter().map(|p| p.pattern));
+        }
+        if let Some(ref urls) = self.user_data.synced_required_regex_urls.clone() {
+            let (pats, _) = resolve_synced_regex(&self.http, urls).await;
+            let dst = self.user_data.required_regex_patterns.get_or_insert_with(Vec::new);
+            dst.extend(pats.into_iter().map(|p| p.pattern));
+        }
+        if let Some(ref urls) = self.user_data.synced_included_regex_urls.clone() {
+            let (pats, _) = resolve_synced_regex(&self.http, urls).await;
+            let dst = self.user_data.included_regex_patterns.get_or_insert_with(Vec::new);
+            dst.extend(pats.into_iter().map(|p| p.pattern));
+        }
+        if let Some(ref urls) = self.user_data.synced_preferred_regex_urls.clone() {
+            let (pats, _) = resolve_synced_regex(&self.http, urls).await;
+            let dst = self.user_data.preferred_regex_patterns.get_or_insert_with(Vec::new);
+            dst.extend(pats);
+        }
+        if let Some(ref urls) = self.user_data.synced_ranked_regex_urls.clone() {
+            let (pats, _) = resolve_synced_regex(&self.http, urls).await;
+            let dst = self.user_data.ranked_regex_patterns.get_or_insert_with(Vec::new);
+            dst.extend(pats.into_iter().map(|p| crate::models::RankedRegexPattern {
+                pattern: p.pattern,
+                name: p.name,
+                score: 0.0,
+            }));
+        }
+        if let Some(ref urls) = self.user_data.synced_excluded_stream_expression_urls.clone() {
+            let (exprs, _) = resolve_synced_sel(&self.http, urls).await;
+            let dst = self.user_data.excluded_stream_expressions.get_or_insert_with(Vec::new);
+            dst.extend(exprs);
+        }
+        if let Some(ref urls) = self.user_data.synced_required_stream_expression_urls.clone() {
+            let (exprs, _) = resolve_synced_sel(&self.http, urls).await;
+            let dst = self.user_data.required_stream_expressions.get_or_insert_with(Vec::new);
+            dst.extend(exprs);
+        }
+        if let Some(ref urls) = self.user_data.synced_preferred_stream_expression_urls.clone() {
+            let (exprs, _) = resolve_synced_sel(&self.http, urls).await;
+            let dst = self.user_data.preferred_stream_expressions.get_or_insert_with(Vec::new);
+            dst.extend(exprs);
+        }
+        if let Some(ref urls) = self.user_data.synced_included_stream_expression_urls.clone() {
+            let (exprs, _) = resolve_synced_sel(&self.http, urls).await;
+            let dst = self.user_data.included_stream_expressions.get_or_insert_with(Vec::new);
+            dst.extend(exprs);
+        }
     }
 
     fn is_self_scraping(&self, addon: &Addon) -> bool {
@@ -294,6 +352,42 @@ impl AioStreams {
         media_type: &str,
     ) -> Result<AioStreamsResponse<StreamsDataPayload>, ApiError> {
         let mut ctx = StreamContext::new(id, media_type, &self.user_data);
+
+        let need_metadata = self
+            .user_data
+            .digital_release_filter
+            .as_ref()
+            .and_then(|d| d.enabled)
+            .unwrap_or(false)
+            || self
+                .user_data
+                .bitrate
+                .as_ref()
+                .and_then(|b| b.use_metadata_runtime)
+                .unwrap_or(true)
+            || self.user_data.enable_seadex.unwrap_or(true)
+            || self
+                .user_data
+                .title_matching
+                .as_ref()
+                .and_then(|t| t.enabled)
+                .unwrap_or(false)
+            || self
+                .user_data
+                .year_matching
+                .as_ref()
+                .and_then(|y| y.enabled)
+                .unwrap_or(false);
+
+        if need_metadata {
+            let meta_svc = MetadataService::new(
+                self.http.clone(),
+                self.user_data.tmdb_api_key.clone(),
+                self.user_data.tmdb_access_token.clone(),
+            );
+            ctx.metadata = Some(meta_svc.get_metadata(id, media_type).await);
+        }
+
         let filterer = StreamFilterer::new(self.user_data.clone());
         let precomputer = StreamPrecomputer::new(self.user_data.clone());
         let deduplicator = StreamDeduplicator::new(self.user_data.clone());
@@ -303,9 +397,50 @@ impl AioStreams {
         let fetcher = StreamFetcher::new(self.user_data.clone(), self.http.clone());
 
         let addons = self.addons_for_resource("stream", media_type, id);
-        let fetch_res = fetcher.fetch(&addons, &ctx, &filterer).await;
+        let mut fetch_res = fetcher.fetch(&addons, &ctx, &filterer).await;
         let mut errors = fetch_res.errors;
         let mut stats = fetch_res.statistics;
+
+        // Enrich bitrate from metadata runtime and SeaDex tags before downstream stages.
+        let use_meta_runtime = self
+            .user_data
+            .bitrate
+            .as_ref()
+            .and_then(|b| b.use_metadata_runtime)
+            .unwrap_or(true);
+        let runtime_mins = ctx
+            .metadata
+            .as_ref()
+            .and_then(|m| m.episode_runtime.or(m.runtime));
+        if use_meta_runtime {
+            if let Some(mins) = runtime_mins {
+                if mins > 0 {
+                    let secs = (mins as u64) * 60;
+                    for s in &mut fetch_res.streams {
+                        if s.bitrate.is_none() {
+                            if let Some(sz) = s.size {
+                                if sz > 0 {
+                                    s.bitrate = Some((sz * 8) / secs);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.user_data.enable_seadex.unwrap_or(true) {
+            if let Some(aid) = ctx.metadata.as_ref().and_then(|m| m.anilist_id) {
+                if let Ok(releases) = SeaDexDataset::get_by_anilist_id(&self.http, aid).await {
+                    if !releases.is_empty() {
+                        SeaDexDataset::tag_streams(&mut fetch_res.streams, &releases);
+                        if let Some(ref mut meta) = ctx.metadata {
+                            meta.has_seadex = Some(true);
+                        }
+                    }
+                }
+            }
+        }
 
         let mut timings = PipelineTimings::default();
 
@@ -364,6 +499,8 @@ impl AioStreams {
                 pf.languages.retain(|l| l != "Original");
             }
         }
+
+        build_play_chain(&mut streams, &self.user_data);
 
         if self.user_data.external_downloads == Some(true) {
             let mut expanded = Vec::with_capacity(streams.len() * 2);
@@ -477,18 +614,21 @@ impl AioStreams {
             .ok_or_else(|| {
                 ApiError::with_message(crate::error::ErrorCode::BadRequest, "Addon not found")
             })?;
-        AddonWrapper::new(addon.clone(), self.http.clone())
+        let mut metas = AddonWrapper::new(addon.clone(), self.http.clone())
             .get_catalog(media_type, raw_id, extras)
-            .await
+            .await?;
+        apply_poster_to_catalog(&mut metas, &self.user_data);
+        Ok(metas)
     }
 
     pub async fn get_meta(&self, media_type: &str, id: &str) -> Result<Meta, ApiError> {
         let candidates = self.addons_for_resource("meta", media_type, id);
         for addon in candidates {
-            if let Ok(meta) = AddonWrapper::new(addon, self.http.clone())
+            if let Ok(mut meta) = AddonWrapper::new(addon, self.http.clone())
                 .get_meta(media_type, id)
                 .await
             {
+                apply_poster_to_meta(&mut meta, &self.user_data);
                 return Ok(meta);
             }
         }

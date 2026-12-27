@@ -445,3 +445,203 @@ pub fn transform_chill_link_streams(streams: &[ParsedStream]) -> ChillLinkStream
         .collect();
     ChillLinkStreamsResponse { streams: items }
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchApiStream {
+    pub info_hash: Option<String>,
+    pub url: Option<String>,
+    pub seeders: Option<u32>,
+    pub age: Option<f64>,
+    pub sources: Option<Vec<String>>,
+    pub filename: Option<String>,
+    pub size: Option<u64>,
+    pub indexer: Option<String>,
+    pub duration: Option<u64>,
+    pub bitrate: Option<u64>,
+    pub addon: String,
+    #[serde(rename = "type")]
+    pub stream_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsed_file: Option<crate::models::ParsedFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<crate::models::StreamServiceInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seadex: Option<crate::models::SeadexInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchApiResponse {
+    pub results: Vec<SearchApiStream>,
+    pub filtered: usize,
+    pub errors: Vec<AioStreamsError>,
+}
+
+pub fn transform_search_api_streams(
+    response: &AioStreamsResponse<StreamsDataPayload>,
+    filtered_count: usize,
+) -> SearchApiResponse {
+    let results = response
+        .data
+        .streams
+        .iter()
+        .map(|s| SearchApiStream {
+            info_hash: s.torrent.as_ref().and_then(|t| t.info_hash.clone()),
+            url: s.url.clone(),
+            seeders: s.torrent.as_ref().and_then(|t| t.seeders),
+            age: s.age,
+            sources: s.torrent.as_ref().and_then(|t| t.sources.clone()),
+            filename: s.filename.clone(),
+            size: s.size,
+            indexer: s.indexer.clone(),
+            duration: s.duration,
+            bitrate: s.bitrate,
+            addon: s.addon.display_name(),
+            stream_type: s.stream_type.clone(),
+            parsed_file: s.parsed_file.clone(),
+            service: s.service.clone(),
+            folder_size: s.folder_size,
+            seadex: s.seadex.clone(),
+        })
+        .collect();
+    SearchApiResponse {
+        results,
+        filtered: filtered_count,
+        errors: response.errors.clone(),
+    }
+}
+
+pub fn build_nab_caps_xml(is_newznab: bool) -> String {
+    let title = if is_newznab {
+        "AIOStreams Newznab"
+    } else {
+        "AIOStreams Torznab"
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<caps>
+  <server version="1.0" title="{title}" />
+  <limits max="200" default="100" />
+  <searching>
+    <search available="yes" supportedParams="q" />
+    <tv-search available="yes" supportedParams="q,imdbid,season,ep" />
+    <movie-search available="yes" supportedParams="q,imdbid" />
+  </searching>
+  <categories>
+    <category id="2000" name="Movies" />
+    <category id="5000" name="TV" />
+    <category id="5070" name="Anime" />
+  </categories>
+</caps>"#
+    )
+}
+
+pub fn build_nab_search_xml(
+    streams: &[ParsedStream],
+    is_newznab: bool,
+    base_url: &str,
+) -> String {
+    let ns_prefix = if is_newznab { "newznab" } else { "torznab" };
+    let ns_uri = if is_newznab {
+        "http://www.newznab.com/DTD/2010/feeds/attributes/"
+    } else {
+        "http://torznab.com/schemas/2015/feed"
+    };
+    let title = if is_newznab {
+        "AIOStreams Newznab Feed"
+    } else {
+        "AIOStreams Torznab Feed"
+    };
+
+    let mut items_xml = String::new();
+    for s in streams {
+        let info_hash = s.torrent.as_ref().and_then(|t| t.info_hash.as_deref());
+        let link = if is_newznab {
+            s.nzb_url.as_deref().or(s.url.as_deref()).unwrap_or("")
+        } else {
+            s.url.as_deref().unwrap_or("")
+        };
+        if !is_newznab && info_hash.is_none() && link.is_empty() {
+            continue;
+        }
+        if is_newznab && link.is_empty() {
+            continue;
+        }
+
+        let item_title = xml_escape(
+            s.filename
+                .as_deref()
+                .or(s.original_description.as_deref())
+                .unwrap_or("Stream"),
+        );
+        let size = s.size.unwrap_or(0);
+        let guid = xml_escape(&s.id);
+        let enc_url = if !link.is_empty() {
+            xml_escape(link)
+        } else if let Some(hash) = info_hash {
+            xml_escape(&format!("magnet:?xt=urn:btih:{hash}"))
+        } else {
+            String::new()
+        };
+
+        let mut attrs = format!(
+            r#"<{ns_prefix}:attr name="size" value="{size}" />"#
+        );
+        if !is_newznab {
+            if let Some(hash) = info_hash {
+                attrs.push_str(&format!(
+                    r#"<{ns_prefix}:attr name="infohash" value="{}" /><{ns_prefix}:attr name="magneturl" value="{}" />"#,
+                    xml_escape(hash),
+                    xml_escape(&format!("magnet:?xt=urn:btih:{hash}"))
+                ));
+            }
+            if let Some(seeders) = s.torrent.as_ref().and_then(|t| t.seeders) {
+                attrs.push_str(&format!(
+                    r#"<{ns_prefix}:attr name="seeders" value="{seeders}" />"#
+                ));
+            }
+        }
+
+        let mime = if is_newznab {
+            "application/x-nzb"
+        } else {
+            "application/x-bittorrent"
+        };
+
+        items_xml.push_str(&format!(
+            r#"
+    <item>
+      <title>{item_title}</title>
+      <guid>{guid}</guid>
+      <link>{enc_url}</link>
+      <size>{size}</size>
+      <enclosure url="{enc_url}" length="{size}" type="{mime}" />
+      {attrs}
+    </item>"#
+        ));
+    }
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:{ns_prefix}="{ns_uri}">
+  <channel>
+    <title>{title}</title>
+    <link>{}</link>
+    <description>{title}</description>{items_xml}
+  </channel>
+</rss>"#,
+        xml_escape(base_url)
+    )
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}

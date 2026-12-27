@@ -4,13 +4,39 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use aiostreams_core::{ApiError, Database, ErrorCode};
+use aiostreams_core::sync::merge_configs;
+use aiostreams_core::{ApiError, Database, ErrorCode, UserData};
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
     pub http: reqwest::Client,
     pub started_at: DateTime<Utc>,
+}
+
+impl AppState {
+    /// Loads a user configuration and merges its `parentConfig` if present (non-recursive 1-hop).
+    pub async fn load_effective_user(
+        &self,
+        uuid: &str,
+        password_or_enc: &str,
+    ) -> Result<UserData, ApiError> {
+        let user = self.db.get_user(uuid, password_or_enc).await?;
+        if let Some(ref parent_ref) = user.parent_config {
+            if parent_ref.uuid == uuid {
+                return Err(ApiError::new(ErrorCode::ParentConfigSelfReference));
+            }
+            if !parent_ref.uuid.is_empty() && !parent_ref.password.is_empty() {
+                let parent = self
+                    .db
+                    .get_user(&parent_ref.uuid, &parent_ref.password)
+                    .await
+                    .map_err(|_| ApiError::new(ErrorCode::ParentConfigUnavailable))?;
+                return Ok(merge_configs(&parent, &user));
+            }
+        }
+        Ok(user)
+    }
 }
 
 #[derive(Debug, Serialize)]

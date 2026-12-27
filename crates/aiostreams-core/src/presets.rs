@@ -2,6 +2,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 
+use crate::builtins::{encode_builtin_config, BuiltinAddonConfig};
 use crate::config::GLOBAL_CONFIG;
 use crate::constants::{BUILTIN_SUPPORTED_SERVICES, RESOURCES, STREAM_TYPES};
 use crate::crypto::get_simple_text_hash;
@@ -399,7 +400,6 @@ impl PresetManager {
         let base_manifest_url = if let Some(url) = preset
             .options
             .get("manifestUrl")
-            .or_else(|| preset.options.get("url"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
         {
@@ -410,7 +410,20 @@ impl PresetManager {
                     "easynews-search" => "easynews",
                     other => other,
                 };
-                format!("{}/builtins/{slug}/manifest.json", GLOBAL_CONFIG.base_url)
+                let cfg = BuiltinAddonConfig::from_user_and_options(user_data, &preset.options);
+                let encoded = encode_builtin_config(&cfg)?;
+                format!(
+                    "{}/builtins/{slug}/{}/manifest.json",
+                    GLOBAL_CONFIG.base_url,
+                    urlencoding::encode(&encoded)
+                )
+            } else if let Some(url) = preset
+                .options
+                .get("url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                normalize_manifest_url(url)
             } else if !m.default_url.is_empty() {
                 build_preset_manifest_url(m.id, m.default_url, user_data, &preset.options)
             } else {
@@ -419,6 +432,13 @@ impl PresetManager {
                     format!("Missing manifest URL for preset '{}'", preset.preset_type),
                 ));
             }
+        } else if let Some(url) = preset
+            .options
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            normalize_manifest_url(url)
         } else {
             return Err(ApiError::with_message(
                 ErrorCode::BadRequest,
