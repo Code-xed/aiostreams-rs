@@ -97,7 +97,7 @@ async fn auth_manifest(
 }
 
 async fn alias_manifest(
-    State(state): State<AppState>,
+    state: State<AppState>,
     Path(alias): Path<String>,
 ) -> Result<Json<Manifest>, ServerError> {
     let (uuid, enc_pw) = state
@@ -210,7 +210,7 @@ async fn auth_stream(
 }
 
 async fn alias_stream(
-    State(state): State<AppState>,
+    state: State<AppState>,
     headers: HeaderMap,
     Path((alias, media_type, id_json)): Path<(String, String, String)>,
 ) -> Result<Json<aiostreams_core::AioStreamResponse>, ServerError> {

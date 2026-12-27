@@ -6,7 +6,7 @@ use aiostreams_core::crypto::{
 use aiostreams_core::formatter::{Formatter, FormatterContext};
 use aiostreams_core::models::{
     Addon, DeduplicatorConfig, FormatterConfig, FormatterDefinitions, FormatterTemplate,
-    ParsedFile, ParsedStream, Preset, PresetRef, ResultLimitOptions, SortCriteria, SortCriterion,
+    ParsedStream, Preset, PresetRef, ResultLimitOptions, SortCriteria, SortCriterion,
     StreamContext, StreamExpressionEntry, StreamServiceInfo, TorrentInfo, UserData,
 };
 use aiostreams_core::parser::{select_streams, FileParser};
