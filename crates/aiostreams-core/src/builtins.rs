@@ -876,10 +876,8 @@ pub fn parse_nab_xml(xml: &str, is_newznab: bool) -> Vec<ScrapedItem> {
                                     item.magnet = Some(v);
                                 }
                             }
-                            "size" => {
-                                if item.size.is_none() {
-                                    item.size = text.parse::<u64>().ok();
-                                }
+                            "size" if item.size.is_none() => {
+                                item.size = text.parse::<u64>().ok();
                             }
                             _ => {}
                         }
