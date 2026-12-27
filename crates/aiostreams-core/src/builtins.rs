@@ -1053,7 +1053,11 @@ pub async fn search_seadex(
         .into_iter()
         .filter(|t| !t.info_hash.is_empty())
         .map(|t| ScrapedItem {
-            title: format!("[{}] {}", t.release_group, t.info_hash),
+            title: format!(
+                "[{}] {}",
+                t.release_group.as_deref().unwrap_or("SeaDex"),
+                t.info_hash
+            ),
             info_hash: Some(t.info_hash.to_lowercase()),
             indexer: "SeaDex".to_string(),
             seadex_best: Some(t.is_best),
