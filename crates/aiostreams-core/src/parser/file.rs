@@ -483,7 +483,7 @@ fn extract_title(filename: &str) -> Option<String> {
         }
     }
     let slice = filename[..best_end]
-        .trim_start_matches(|c: char| c == '[' || c == '(')
+        .trim_start_matches(['[', '('])
         .replace(['.', '_'], " ");
     let cleaned = slice.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.is_empty() {

@@ -82,7 +82,7 @@ impl Proxifier {
 
         match proxy.generate_urls(&inputs).await {
             Ok(urls) => {
-                for (idx, proxied_url) in target_indices.into_iter().zip(urls.into_iter()) {
+                for (idx, proxied_url) in target_indices.into_iter().zip(urls) {
                     streams[idx].url = Some(proxied_url);
                     streams[idx].proxied = Some(true);
                 }

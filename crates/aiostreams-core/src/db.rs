@@ -255,14 +255,14 @@ impl Database {
         let conn2 = Arc::clone(&self.conn);
         let uuid_touch = uuid.to_string();
         let now = Utc::now().to_rfc3339();
-        let _ = task::spawn_blocking(move || {
+        drop(task::spawn_blocking(move || {
             if let Ok(guard) = conn2.lock() {
                 let _ = guard.execute(
                     "UPDATE users SET last_accessed_at = ?1 WHERE uuid = ?2",
                     params![now, uuid_touch],
                 );
             }
-        });
+        }));
 
         Ok(user_data)
     }

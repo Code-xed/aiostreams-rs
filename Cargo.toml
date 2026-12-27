@@ -9,9 +9,6 @@ members = [
 version = "2.39.3"
 edition = "2021"
 license = "GPL-3.0"
-repository = "https://github.com/Viren070/AIOStreams"
-authors = ["AIOStreams-RS Contributors"]
-rust-version = "1.82"
 
 [workspace.dependencies]
 anyhow = "1.0"
