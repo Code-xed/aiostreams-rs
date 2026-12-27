@@ -135,40 +135,56 @@ async fn fetch_sel_url(
 
 /// Merges `parent` configuration beneath `child` configuration (used for `parentConfig` inheritance).
 pub fn merge_configs(parent: &UserData, child: &UserData) -> UserData {
-    let mut merged = child.clone();
-    if merged.presets.is_none() {
-        merged.presets = parent.presets.clone();
+    let Ok(Value::Object(mut base)) = serde_json::to_value(parent) else {
+        return child.clone();
+    };
+    let Ok(Value::Object(overlay)) = serde_json::to_value(child) else {
+        return child.clone();
+    };
+
+    const UNION_STRING_LISTS: &[&str] = &[
+        "excludedKeywords",
+        "includedKeywords",
+        "requiredKeywords",
+        "excludedRegexPatterns",
+        "includedRegexPatterns",
+        "requiredRegexPatterns",
+        "excludedReleaseGroups",
+        "includedReleaseGroups",
+        "requiredReleaseGroups",
+    ];
+
+    let child_has_custom_sort = serde_json::to_value(&child.sort_criteria).ok()
+        != serde_json::to_value(crate::models::SortCriteria::default()).ok();
+    let child_has_custom_fmt = serde_json::to_value(&child.formatter).ok()
+        != serde_json::to_value(crate::models::FormatterConfig::default()).ok();
+
+    for (key, val) in overlay {
+        if val.is_null() {
+            continue;
+        }
+        if key == "sortCriteria" && !child_has_custom_sort {
+            continue;
+        }
+        if key == "formatter" && !child_has_custom_fmt {
+            continue;
+        }
+        if UNION_STRING_LISTS.contains(&key.as_str()) {
+            if let (Some(Value::Array(parent_arr)), Value::Array(child_arr)) =
+                (base.get_mut(&key), &val)
+            {
+                for item in child_arr {
+                    if !parent_arr.contains(item) {
+                        parent_arr.push(item.clone());
+                    }
+                }
+                continue;
+            }
+        }
+        base.insert(key, val);
     }
-    if merged.services.is_none() {
-        merged.services = parent.services.clone();
-    }
-    if merged.proxy.is_none() {
-        merged.proxy = parent.proxy.clone();
-    }
-    if merged.deduplicator.is_none() {
-        merged.deduplicator = parent.deduplicator.clone();
-    }
-    if merged.result_limits.is_none() {
-        merged.result_limits = parent.result_limits.clone();
-    }
-    if merged.tmdb_api_key.is_none() {
-        merged.tmdb_api_key = parent.tmdb_api_key.clone();
-    }
-    if merged.tmdb_access_token.is_none() {
-        merged.tmdb_access_token = parent.tmdb_access_token.clone();
-    }
-    if merged.tvdb_api_key.is_none() {
-        merged.tvdb_api_key = parent.tvdb_api_key.clone();
-    }
-    if merged.rpdb_api_key.is_none() {
-        merged.rpdb_api_key = parent.rpdb_api_key.clone();
-    }
-    if merged.top_poster_api_key.is_none() {
-        merged.top_poster_api_key = parent.top_poster_api_key.clone();
-    }
-    if merged.addon_name.is_none() {
-        merged.addon_name = parent.addon_name.clone();
-    }
+
+    let mut merged: UserData = serde_json::from_value(Value::Object(base)).unwrap_or_else(|_| child.clone());
     merged.trusted = Some(parent.trusted.unwrap_or(false) || child.trusted.unwrap_or(false));
     merged
 }

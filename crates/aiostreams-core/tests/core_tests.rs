@@ -478,7 +478,7 @@ fn test_poster_services_and_catalog_rewrite() {
         .expect("rpdb poster service");
     assert_eq!(
         rpdb.get_poster_url("movie", "tt1375666").as_deref(),
-        Some("https://api.ratingposterdb.com/t0-free-rpdb/imdb/poster-default/tt1375666.jpg")
+        Some("https://api.ratingposterdb.com/t0-free-rpdb/imdb/poster-default/tt1375666.jpg?fallback=true")
     );
 
     let custom =
