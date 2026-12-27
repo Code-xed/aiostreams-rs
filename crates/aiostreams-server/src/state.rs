@@ -3,6 +3,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use std::path::PathBuf;
 
 use aiostreams_core::sync::merge_configs;
 use aiostreams_core::{ApiError, Database, ErrorCode, UserData};
@@ -12,6 +13,7 @@ pub struct AppState {
     pub db: Database,
     pub http: reqwest::Client,
     pub started_at: DateTime<Utc>,
+    pub frontend_dir: Option<PathBuf>,
 }
 
 impl AppState {

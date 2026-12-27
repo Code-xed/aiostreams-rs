@@ -1,6 +1,6 @@
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
-use axum::response::{Html, IntoResponse};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 
@@ -32,7 +32,18 @@ pub fn router() -> Router<AppState> {
         .route("/u/{alias}/stream/{media_type}/{id_json}", get(alias_stream))
 }
 
-async fn configure_page() -> impl IntoResponse {
+pub async fn serve_spa_or_fallback(frontend_dir: Option<&std::path::Path>) -> Response {
+    if let Some(dir) = frontend_dir {
+        let index_path = dir.join("index.html");
+        if let Ok(html) = tokio::fs::read_to_string(&index_path).await {
+            return (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-cache")],
+                Html(html),
+            )
+                .into_response();
+        }
+    }
     Html(format!(
         r#"<!doctype html>
 <html lang="en">
@@ -67,6 +78,11 @@ async fn configure_page() -> impl IntoResponse {
         ver = AIOSTREAMS_VERSION,
         desc = GLOBAL_CONFIG.addon_description,
     ))
+    .into_response()
+}
+
+async fn configure_page(State(state): State<AppState>) -> Response {
+    serve_spa_or_fallback(state.frontend_dir.as_deref()).await
 }
 
 async fn public_manifest() -> Json<Manifest> {

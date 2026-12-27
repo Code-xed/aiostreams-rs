@@ -1,20 +1,64 @@
 mod routes;
 mod state;
 
-use axum::response::Redirect;
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::Router;
 use chrono::Utc;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{fmt, EnvFilter};
 
 use aiostreams_core::constants::{AIOSTREAMS_VERSION, API_VERSION};
 use aiostreams_core::{Database, GLOBAL_CONFIG};
 
+use crate::routes::stremio::serve_spa_or_fallback;
 use crate::state::AppState;
+
+fn detect_frontend_dir() -> Option<PathBuf> {
+    let candidates = [
+        std::env::var("FRONTEND_DIR").ok().map(PathBuf::from),
+        Some(PathBuf::from("./frontend/dist")),
+        Some(PathBuf::from("/app/frontend/dist")),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|p| p.join("index.html").is_file())
+}
+
+async fn spa_page(State(state): State<AppState>) -> Response {
+    serve_spa_or_fallback(state.frontend_dir.as_deref()).await
+}
+
+async fn logo_handler(State(state): State<AppState>) -> Response {
+    if let Some(ref dir) = state.frontend_dir {
+        let filename = if GLOBAL_CONFIG.alternate_design {
+            "logo_alt.png"
+        } else {
+            "logo.png"
+        };
+        let path = dir.join(filename);
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "image/png"),
+                    (header::CACHE_CONTROL, "public, max-age=3600"),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -26,21 +70,57 @@ async fn main() -> anyhow::Result<()> {
     let http = reqwest::Client::builder()
         .user_agent(format!("AIOStreams-RS/{AIOSTREAMS_VERSION}"))
         .build()?;
+    let frontend_dir = detect_frontend_dir();
+    if let Some(ref dir) = frontend_dir {
+        tracing::info!("Serving Web Frontend static assets from {}", dir.display());
+    } else {
+        tracing::info!("No FRONTEND_DIR found; serving fallback configure info HTML");
+    }
 
     let state = AppState {
         db,
         http,
         started_at: Utc::now(),
+        frontend_dir: frontend_dir.clone(),
     };
 
     let api_prefix = format!("/api/v{API_VERSION}");
-    let app = Router::new()
-        .route("/", get(|| async { Redirect::temporary("/stremio/configure") }))
+    let mut app = Router::new()
+        .route(
+            "/",
+            get(|state: State<AppState>| async move {
+                if state.frontend_dir.is_some() {
+                    serve_spa_or_fallback(state.frontend_dir.as_deref()).await
+                } else {
+                    Redirect::temporary("/stremio/configure").into_response()
+                }
+            }),
+        )
         .route("/configure", get(|| async { Redirect::temporary("/stremio/configure") }))
+        .route("/login", get(spa_page))
+        .route("/splashscreen", get(spa_page))
+        .route("/oauth/callback/gdrive", get(spa_page))
+        .route("/party/join", get(spa_page))
+        .route("/dashboard", get(spa_page))
+        .route("/dashboard/{*rest}", get(spa_page))
+        .route("/logo.png", get(logo_handler))
         .nest(&api_prefix, routes::api::router())
         .nest("/stremio", routes::stremio::router())
         .nest("/chilllink", routes::chilllink::router())
-        .nest("/builtins", routes::builtins::router())
+        .nest("/builtins", routes::builtins::router());
+
+    if let Some(ref dir) = frontend_dir {
+        app = app
+            .nest_service(
+                "/assets",
+                ServeDir::new(dir.join("assets")).precompressed_gzip(),
+            )
+            .fallback_service(
+                ServeDir::new(dir).append_index_html_on_directories(false),
+            );
+    }
+
+    let app = app
         .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())

@@ -83,6 +83,40 @@ async fn health(State(state): State<AppState>) -> Result<impl IntoResponse, Serv
     Ok(ApiResponse::<Value>::ok_detail("OK", None))
 }
 
+fn default_service_credentials(id: &str) -> Vec<Value> {
+    match id {
+        "easynews" => vec![
+            json!({ "id": "username", "name": "Username", "description": "Easynews username", "type": "string", "required": true }),
+            json!({ "id": "password", "name": "Password", "description": "Easynews password", "type": "password", "required": true }),
+        ],
+        "nzbdav" | "altmount" => vec![
+            json!({ "id": "url", "name": "Server URL", "description": "SABnzbd-compatible API URL", "type": "string", "required": true }),
+            json!({ "id": "apiKey", "name": "API Key", "description": "API Key", "type": "password", "required": true }),
+            json!({ "id": "webdavUrl", "name": "WebDAV URL", "description": "WebDAV base URL for streaming", "type": "string", "required": false }),
+        ],
+        _ => vec![
+            json!({ "id": "apiKey", "name": "API Key", "description": "Service API key or token", "type": "password", "required": true }),
+        ],
+    }
+}
+
+fn preset_default_options(id: &str, builtin: bool) -> Vec<Value> {
+    let mut opts = vec![
+        json!({ "id": "name", "name": "Name", "description": "Custom display name for this addon", "type": "string", "required": false }),
+        json!({ "id": "timeout", "name": "Timeout (ms)", "description": "Override addon request timeout in milliseconds", "type": "number", "required": false }),
+    ];
+    if matches!(id, "prowlarr" | "torznab" | "newznab") {
+        opts.push(json!({ "id": "url", "name": "URL", "description": "Indexer endpoint URL", "type": "string", "required": true }));
+        opts.push(json!({ "id": "apiKey", "name": "API Key", "description": "Indexer API key", "type": "password", "required": true }));
+    } else if id == "easynews-search" {
+        opts.push(json!({ "id": "username", "name": "Username", "description": "Easynews username", "type": "string", "required": false }));
+        opts.push(json!({ "id": "password", "name": "Password", "description": "Easynews password", "type": "password", "required": false }));
+    } else if !builtin {
+        opts.push(json!({ "id": "manifestUrl", "name": "Manifest URL", "description": "Override the addon manifest.json URL", "type": "string", "required": id == "custom" }));
+    }
+    opts
+}
+
 async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
     let users = state.db.user_count().await.ok();
     let services: HashMap<&str, Value> = SERVICES
@@ -98,11 +132,40 @@ async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, Serv
                         "capabilities": m.capabilities,
                         "knownNames": m.known_names,
                         "signUpText": m.sign_up_text,
+                        "credentials": default_service_credentials(m.id),
                     }),
                 )
             })
         })
         .collect();
+
+    let presets: Vec<Value> = PresetManager::list_all()
+        .iter()
+        .map(|p| {
+            json!({
+                "ID": p.id,
+                "NAME": p.name,
+                "DESCRIPTION": p.description,
+                "SUPPORTED_RESOURCES": p.supported_resources,
+                "SUPPORTED_STREAM_TYPES": p.supported_stream_types,
+                "SUPPORTED_SERVICES": p.supported_services,
+                "BUILTIN": p.builtin,
+                "CATEGORY": p.category,
+                "OPTIONS": preset_default_options(p.id, p.builtin),
+            })
+        })
+        .collect();
+
+    let empty_proxy = json!({
+        "enabled": Value::Null,
+        "id": Value::Null,
+        "url": Value::Null,
+        "publicUrl": Value::Null,
+        "publicIp": Value::Null,
+        "credentials": Value::Null,
+        "proxiedServices": Value::Null,
+        "disableProxiedAddons": false,
+    });
 
     let payload = json!({
         "version": AIOSTREAMS_VERSION,
@@ -118,11 +181,57 @@ async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, Serv
             "alternateDesign": GLOBAL_CONFIG.alternate_design,
             "protected": !GLOBAL_CONFIG.auth_users.is_empty(),
             "searchApiDisabled": !GLOBAL_CONFIG.enable_search_api,
-            "presets": PresetManager::list_all(),
+            "nabApiDisabled": false,
+            "analyticsEnabled": false,
+            "userAnalyticsEnabled": false,
+            "configSessionsEnabled": false,
+            "loggingSensitiveInfo": false,
+            "community": { "url": Value::Null },
+            "oidc": {
+                "enabled": false,
+                "buttonLabel": "Sign in",
+                "autoRedirect": false,
+                "localLoginEnabled": true,
+            },
+            "jellyfin": {
+                "enabled": false,
+                "maxVersions": 0,
+                "maxAppVersions": 0,
+                "resolveOnOpen": false,
+                "maxCatalogItems": 0,
+                "maxLibraries": 0,
+                "maxProfiles": 0,
+                "pinSignIn": false,
+                "maxTrackers": 0,
+                "segments": { "enabled": false, "providers": [] },
+            },
+            "metadata": {
+                "tmdb": {
+                    "accessToken": GLOBAL_CONFIG.tmdb_access_token.is_some(),
+                    "apiKey": GLOBAL_CONFIG.tmdb_api_key.is_some(),
+                },
+                "tvdb": {
+                    "apiKey": GLOBAL_CONFIG.tvdb_api_key.is_some(),
+                },
+            },
+            "remuxdb": { "enabled": false },
+            "regexAccess": { "level": "all", "patterns": [], "urls": [] },
+            "selSyncAccess": { "level": "trusted", "trustedUrls": [] },
+            "variants": { "access": "all", "max": 10, "maxWork": 100 },
+            "healthChecks": { "access": "all", "max": 10, "minTtl": 60, "maxTimeout": 10000, "maxBytes": 1048576 },
+            "forced": { "proxy": empty_proxy },
+            "defaults": { "proxy": empty_proxy, "timeout": GLOBAL_CONFIG.default_timeout_ms },
+            "presets": presets,
             "services": services,
             "limits": {
+                "maxMergedCatalogSources": 20,
                 "maxAddons": GLOBAL_CONFIG.max_addons,
                 "maxStreamExpressions": GLOBAL_CONFIG.max_stream_expressions,
+                "maxStreamExpressionsTotalCharacters": GLOBAL_CONFIG.max_stream_expression_length,
+                "maxFailoverAttempts": 10,
+                "maxParallelAttempts": 5,
+                "maxBackgroundPings": 5,
+                "maxLinkedAccounts": 5,
             }
         }
     });
@@ -159,9 +268,15 @@ fn extract_basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
     Some((u.to_string(), p.to_string()))
 }
 
+#[derive(Debug, Deserialize)]
+struct GetUserQuery {
+    raw: Option<String>,
+}
+
 async fn get_user(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<GetUserQuery>,
 ) -> Result<impl IntoResponse, ServerError> {
     let (uuid, password) = extract_basic_auth(&headers).ok_or_else(|| {
         ApiError::with_message(
@@ -169,15 +284,23 @@ async fn get_user(
             "Authorization header (Basic) is required",
         )
     })?;
-    let user_data = state.load_effective_user(&uuid, &password).await?;
-    Ok(ApiResponse::ok(user_data))
+    let user_data = if q.raw.as_deref() == Some("true") {
+        state.db.get_user(&uuid, &password).await?
+    } else {
+        state.load_effective_user(&uuid, &password).await?
+    };
+    let encrypted_password = encrypt_string(&password, Some(&GLOBAL_CONFIG.secret_key))?;
+    Ok(ApiResponse::ok(json!({
+        "userData": user_data,
+        "encryptedPassword": encrypted_password,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UserMutationRequest {
     config: UserData,
-    password: String,
+    password: Option<String>,
     uuid: Option<String>,
 }
 
@@ -185,7 +308,10 @@ async fn create_user(
     State(state): State<AppState>,
     Json(req): Json<UserMutationRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let created = state.db.create_user(req.config, &req.password).await?;
+    let password = req.password.as_deref().ok_or_else(|| {
+        ApiError::with_message(ErrorCode::MissingRequiredFields, "password is required")
+    })?;
+    let created = state.db.create_user(req.config, password).await?;
     Ok((StatusCode::CREATED, ApiResponse::ok(created)))
 }
 
@@ -200,11 +326,17 @@ async fn update_user(
             let u = req.uuid.clone().ok_or_else(|| {
                 ApiError::with_message(ErrorCode::MissingRequiredFields, "uuid is required")
             })?;
-            (u, req.password.clone())
+            let p = req.password.clone().ok_or_else(|| {
+                ApiError::with_message(ErrorCode::MissingRequiredFields, "password is required")
+            })?;
+            (u, p)
         }
     };
     let updated = state.db.update_user(&uuid, &password, req.config).await?;
-    Ok(ApiResponse::ok(updated))
+    Ok(ApiResponse::ok(json!({
+        "uuid": uuid,
+        "userData": updated,
+    })))
 }
 
 async fn delete_user(
