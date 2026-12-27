@@ -51,12 +51,13 @@ static PARSE_TABLES: Lazy<ParseTables> = Lazy::new(|| ParseTables {
     ],
     qualities: vec![
         (
-            "BluRay REMUX",
-            make_fancy(r"(?<!dvd.*)(bd|br|b|uhd)?remux(?!.*dvd)"),
+            "DVD REMUX",
+            make_fancy(r"(hd[ .\-_]?)?dvd.*remux|remux.*(hd[ .\-_]?)?dvd"),
         ),
+        ("BluRay REMUX", make_fancy(r"(bd|br|b|uhd)?remux(?!.*dvd)")),
         (
             "BluRay",
-            make_fancy(r"(?<!remux.*)((bd|blu[ .\-_]?ray)([ .\-_]?rip)?|br[ .\-_]?rip)(?!.*remux)"),
+            make_fancy(r"((bd|blu[ .\-_]?ray)([ .\-_]?rip)?|br[ .\-_]?rip)(?!.*remux)"),
         ),
         (
             "WEB-DL",
@@ -65,10 +66,6 @@ static PARSE_TABLES: Lazy<ParseTables> = Lazy::new(|| ParseTables {
         ("WEBRip", make_fancy(r"web[ .\-_]?rip")),
         ("HDRip", make_fancy(r"hd[ .\-_]?rip|web[ .\-_]?dl[ .\-_]?rip")),
         ("HC HD-Rip", make_fancy(r"hc|hd[ .\-_]?rip")),
-        (
-            "DVD REMUX",
-            make_fancy(r"(hd[ .\-_]?)?dvd.*remux|remux.*(hd[ .\-_]?)?dvd"),
-        ),
         ("DVDRip", make_fancy(r"dvd[ .\-_]?(rip|mux|r|full|5|9)?")),
         (
             "HDTV",
@@ -120,7 +117,7 @@ static PARSE_TABLES: Lazy<ParseTables> = Lazy::new(|| ParseTables {
         (
             "DD",
             make_fancy(
-                r"(d(olby)?[ .\-_]?d(igital)?(?:[ .\-_]?(5[ .\-_]?1|7[ .\-_]?1|2[ .\-_]?0?))?)|(?<!e[ .\-_]?)ac[ .\-_]?3",
+                r"(d(olby)?[ .\-_]?d(igital)?(?:[ .\-_]?(5[ .\-_]?1|7[ .\-_]?1|2[ .\-_]?0?))?)|(?<!e)(?<!e[ .\-_])ac[ .\-_]?3",
             ),
         ),
         ("DTS:X", make_fancy(r"dts[ .\-:_]?x")),
