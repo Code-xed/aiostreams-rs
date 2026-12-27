@@ -474,28 +474,27 @@ fn test_poster_services_and_catalog_rewrite() {
     use aiostreams_core::poster::{apply_poster_to_catalog, create_poster_service_from_params};
 
     let params = HashMap::new();
-    let rpdb = create_poster_service_from_params("rpdb", Some("t0-free-rpdb"), &params)
+    let rpdb = create_poster_service_from_params("rpdb", "t0-free-rpdb", &params)
         .expect("rpdb poster service");
     assert_eq!(
-        rpdb.get_poster_url("movie", "tt1375666", false).as_deref(),
+        rpdb.get_poster_url("movie", "tt1375666").as_deref(),
         Some("https://api.ratingposterdb.com/t0-free-rpdb/imdb/poster-default/tt1375666.jpg")
     );
 
-    let custom = create_poster_service_from_params("custom", Some("https://posters.local"), &params)
-        .expect("custom poster");
+    let custom =
+        create_poster_service_from_params("custom", "https://posters.local/{id}.jpg", &params)
+            .expect("custom poster");
     assert!(custom
-        .get_poster_url("movie", "tt1375666", true)
+        .get_poster_url("movie", "tt1375666")
         .unwrap()
         .contains("posters.local"));
 
     let mut metas = vec![MetaPreview {
         id: "tt1375666".to_string(),
-        media_type: "movie".to_string(),
-        name: "Inception".to_string(),
+        meta_type: "movie".to_string(),
+        name: Some("Inception".to_string()),
         poster: Some("https://orig.example.com/poster.jpg".to_string()),
         poster_shape: None,
-        background: None,
-        logo: None,
         description: None,
         release_info: None,
         imdb_rating: None,

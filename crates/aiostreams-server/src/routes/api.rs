@@ -555,7 +555,7 @@ struct SearchApiBody {
 }
 
 async fn run_search(
-    state: &AppState,
+    _state: &AppState,
     user_data: UserData,
     media_type: &str,
     id: &str,
@@ -675,15 +675,24 @@ async fn poster_redirect(
         .get("type")
         .map(|s| s.as_str())
         .unwrap_or("movie");
-    let api_key = params.get("apiKey").map(|s| s.as_str());
+    let api_key = params
+        .get("apiKey")
+        .or_else(|| params.get("url"))
+        .map(|s| s.as_str())
+        .ok_or_else(|| {
+            ApiError::with_message(
+                ErrorCode::MissingRequiredFields,
+                "apiKey query parameter required",
+            )
+        })?;
 
     let svc = create_poster_service_from_params(&service, api_key, &params).ok_or_else(|| {
         ApiError::with_message(
             ErrorCode::BadRequest,
-            format!("Invalid poster service or missing apiKey for '{service}'"),
+            format!("Invalid poster service '{service}'"),
         )
     })?;
-    let poster_url = svc.get_poster_url(media_type, id, true).ok_or_else(|| {
+    let poster_url = svc.get_poster_url(media_type, id).ok_or_else(|| {
         ApiError::with_message(
             ErrorCode::NotFound,
             format!("Could not generate poster URL for {media_type}/{id}"),
