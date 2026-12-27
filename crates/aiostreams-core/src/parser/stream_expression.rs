@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{ApiError, ErrorCode};
 use crate::models::{ParsedStream, StreamContext};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum SelValue {
     Null,
     Bool(bool),

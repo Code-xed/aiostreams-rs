@@ -1406,6 +1406,8 @@ pub struct StreamData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,

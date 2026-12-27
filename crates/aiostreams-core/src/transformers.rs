@@ -235,6 +235,7 @@ impl StremioTransformer {
                 release_key: stream.release_key.clone(),
                 torrent: stream.torrent.clone(),
                 duration: stream.duration,
+                bitrate: stream.bitrate,
                 library: stream.library,
                 id: Some(stream.id.clone()),
             })
