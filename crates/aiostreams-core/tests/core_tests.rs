@@ -39,6 +39,7 @@ fn make_addon(id: &str, name: &str) -> Addon {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_stream(
     id: &str,
     addon_id: &str,
