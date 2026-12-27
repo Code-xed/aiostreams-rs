@@ -154,11 +154,12 @@ impl PosterService for OpenPosterDbService {
             .send()
             .await
             .map_err(|e| ApiError::with_message(ErrorCode::UpstreamError, e.to_string()))?;
+        let ok_status = resp.status().is_success();
         let json: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
         Ok(json
             .get("valid")
             .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| resp.status().is_success()))
+            .unwrap_or(ok_status))
     }
 }
 

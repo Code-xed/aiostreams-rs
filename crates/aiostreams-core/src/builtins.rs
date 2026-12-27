@@ -1048,9 +1048,7 @@ pub async fn search_seadex(
     let Some(aid) = anilist_id else {
         return Vec::new();
     };
-    let Ok(torrents) = SeaDexDataset::get_by_anilist_id(http, aid).await else {
-        return Vec::new();
-    };
+    let torrents = SeaDexDataset::get_by_anilist_id(http, aid).await;
     torrents
         .into_iter()
         .filter(|t| !t.info_hash.is_empty())

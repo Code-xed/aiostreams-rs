@@ -431,12 +431,11 @@ impl AioStreams {
 
         if self.user_data.enable_seadex.unwrap_or(true) {
             if let Some(aid) = ctx.metadata.as_ref().and_then(|m| m.anilist_id) {
-                if let Ok(releases) = SeaDexDataset::get_by_anilist_id(&self.http, aid).await {
-                    if !releases.is_empty() {
-                        SeaDexDataset::tag_streams(&mut fetch_res.streams, &releases);
-                        if let Some(ref mut meta) = ctx.metadata {
-                            meta.has_seadex = Some(true);
-                        }
+                let releases = SeaDexDataset::get_by_anilist_id(&self.http, aid).await;
+                if !releases.is_empty() {
+                    SeaDexDataset::tag_streams(&mut fetch_res.streams, &releases);
+                    if let Some(ref mut meta) = ctx.metadata {
+                        meta.has_seadex = Some(true);
                     }
                 }
             }
