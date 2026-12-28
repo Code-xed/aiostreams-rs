@@ -15,6 +15,14 @@ use crate::db::Database;
 use crate::error::{ApiError, ErrorCode};
 use crate::telemetry::{StreamBanRecord, STREAM_TRACKER};
 
+fn to_unix_sec(ts: i64) -> i64 {
+    if ts > 1_000_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    }
+}
+
 pub const MAX_PROFILES_PER_OWNER: usize = 20;
 static SETTINGS_VERSION: AtomicU64 = AtomicU64::new(1);
 
@@ -1932,8 +1940,8 @@ impl Database {
                         "enabled": r.get::<_, i64>(4)? != 0,
                         "trust": r.get::<_, String>(5)?,
                         "refreshSeconds": r.get::<_, i64>(6)?,
-                        "lastChecked": { let t: i64 = r.get(7)?; if t > 1_000_000_000_000 { t / 1000 } else { t } },
-                        "lastUpdated": { let t: i64 = r.get(8)?; if t > 1_000_000_000_000 { t / 1000 } else { t } },
+                        "lastChecked": to_unix_sec(r.get::<_, i64>(7)?),
+                        "lastUpdated": to_unix_sec(r.get::<_, i64>(8)?),
                         "status": r.get::<_, Option<String>>(9)?,
                         "count": cnt,
                         "uniqueCount": cnt,
@@ -1956,8 +1964,8 @@ impl Database {
                         "name": r.get::<_, String>(2)?,
                         "enabled": r.get::<_, i64>(3)? != 0,
                         "intervalSeconds": r.get::<_, i64>(4)?,
-                        "lastPushed": { let t: i64 = r.get(5)?; if t > 1_000_000_000_000 { t / 1000 } else { t } },
-                        "lastChecked": { let t: i64 = r.get(6)?; if t > 1_000_000_000_000 { t / 1000 } else { t } },
+                        "lastPushed": to_unix_sec(r.get::<_, i64>(5)?),
+                        "lastChecked": to_unix_sec(r.get::<_, i64>(6)?),
                         "status": r.get::<_, Option<String>>(7)?,
                         "error": r.get::<_, Option<String>>(8)?,
                         "hasCredential": true,
