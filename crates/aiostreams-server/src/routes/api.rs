@@ -876,7 +876,7 @@ async fn builtin_proxy(
                 STREAM_TRACKER.record_bytes(&session_id, bytes.len());
                 Ok(bytes)
             }
-            Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
         }
     });
 
