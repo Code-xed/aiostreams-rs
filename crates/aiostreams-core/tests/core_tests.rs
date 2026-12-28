@@ -918,7 +918,7 @@ async fn test_dashboard_store_analytics_profiles_reports_settings_and_blocklist(
 
     // Profiles
     let prof = db
-        .save_profile(&"admin", &creds.uuid, &creds.encrypted_password, "Main Profile")
+        .save_profile("admin", &creds.uuid, &creds.encrypted_password, "Main Profile")
         .await
         .expect("save profile");
     assert_eq!(db.list_profiles("admin").await.unwrap().len(), 1);

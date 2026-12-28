@@ -599,13 +599,11 @@ impl Database {
                         "errors": agg.errs,
                         "errorRate": if agg.reqs > 0 { agg.errs as f64 / agg.reqs as f64 } else { 0.0 },
                         "errorKinds": agg.kinds,
-                        "avgLatencyMs": if agg.reqs > 0 { Some((agg.lat_sum / agg.reqs) as u64) } else { None },
+                        "avgLatencyMs": agg.lat_sum.checked_div(agg.reqs),
                     })
                 })
                 .collect();
-            addons.sort_by(|a, b| {
-                b.get("requests").and_then(|v| v.as_u64()).cmp(&a.get("requests").and_then(|v| v.as_u64()))
-            });
+            addons.sort_by_key(|a| std::cmp::Reverse(a.get("requests").and_then(|v| v.as_u64()).unwrap_or(0)));
             Ok(json!({ "total": total, "customEndpoints": custom_endpoints, "addons": addons }))
         })
         .await
@@ -657,7 +655,7 @@ impl Database {
 
             let to_sorted = |m: HashMap<String, HashSet<String>>| -> Vec<Value> {
                 let mut v: Vec<(String, usize)> = m.into_iter().map(|(k, s)| (k, s.len())).collect();
-                v.sort_by(|a, b| b.1.cmp(&a.1));
+                v.sort_by_key(|a| std::cmp::Reverse(a.1));
                 v.into_iter().map(|(k, count)| json!({ "key": k, "count": count })).collect()
             };
             let service_series: Vec<Value> = svc_day_users
@@ -1108,7 +1106,7 @@ impl Database {
                 }));
             }
             let total = all.len();
-            let pages = ((total + lim - 1) / lim).max(1);
+            let pages = total.div_ceil(lim).max(1);
             let items: Vec<Value> = all.into_iter().skip(offset).take(lim).collect();
             Ok(json!({
                 "items": items,
@@ -1630,8 +1628,8 @@ impl Database {
     ) -> Result<String, ApiError> {
         let code = format!(
             "{}-{}",
-            &generate_uuid()[..4].to_ascii_uppercase(),
-            &generate_uuid()[4..8].to_ascii_uppercase()
+            generate_uuid()[..4].to_ascii_uppercase(),
+            generate_uuid()[4..8].to_ascii_uppercase()
         );
         let now = Utc::now().timestamp_millis();
         let pl = platform.to_string();
