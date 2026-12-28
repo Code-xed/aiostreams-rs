@@ -62,6 +62,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: docker/Dockerfile.build
           push: false
           load: true
           tags: aiostreams-rs:ci-test
@@ -106,6 +107,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: docker/Dockerfile.build
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
