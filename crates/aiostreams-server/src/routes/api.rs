@@ -2,13 +2,15 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{any, get, head, post};
+use axum::routing::{any, delete, get, head, post};
 use axum::{Json, Router};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+use aiostreams_core::auth::{
+    assert_config_access_key, get_config_access_key, is_oidc_available, Permission,
+};
 use aiostreams_core::constants::{service_metadata, AIOSTREAMS_VERSION, SERVICES};
 use aiostreams_core::crypto::{decrypt_string, encrypt_string, IdType};
 use aiostreams_core::debrid::{
@@ -30,10 +32,16 @@ use aiostreams_core::{
     PresetRef, StreamProxyConfig, StreamServiceInfo, TorrentInfo, UserData, GLOBAL_CONFIG,
 };
 
+use crate::auth_middleware::{
+    attach_session, clear_config_session_cookie, inject_access_key, parse_basic_auth, read_cookie,
+    require_permission_api, resolve_config_credentials, set_config_session_cookie,
+    CONFIG_SESSION_COOKIE,
+};
 use crate::state::{ApiResponse, AppState, ServerError};
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .nest("/auth", super::auth::router())
         .route("/health", get(health))
         .route("/status", get(status))
         .route(
@@ -44,6 +52,12 @@ pub fn router() -> Router<AppState> {
                 .put(update_user)
                 .delete(delete_user),
         )
+        .route(
+            "/user/session",
+            post(create_user_session).delete(delete_user_session),
+        )
+        .route("/user/sessions", delete(delete_all_user_sessions))
+        .route("/user/password", post(change_user_password))
         .route("/user/alias", post(create_alias))
         .route("/user/encrypt", post(encrypt_user_payload))
         .route("/user/decrypt", post(decrypt_user_payload))
@@ -179,19 +193,19 @@ async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, Serv
             "baseUrl": GLOBAL_CONFIG.base_url,
             "addonName": GLOBAL_CONFIG.addon_name,
             "alternateDesign": GLOBAL_CONFIG.alternate_design,
-            "protected": !GLOBAL_CONFIG.auth_users.is_empty(),
+            "protected": GLOBAL_CONFIG.auth_required,
             "searchApiDisabled": !GLOBAL_CONFIG.enable_search_api,
             "nabApiDisabled": !GLOBAL_CONFIG.enable_nab_api,
             "analyticsEnabled": false,
             "userAnalyticsEnabled": false,
-            "configSessionsEnabled": false,
+            "configSessionsEnabled": GLOBAL_CONFIG.config_sessions_enabled,
             "loggingSensitiveInfo": false,
             "community": { "url": Value::Null },
             "oidc": {
-                "enabled": false,
-                "buttonLabel": "Sign in",
-                "autoRedirect": false,
-                "localLoginEnabled": true,
+                "enabled": is_oidc_available(),
+                "buttonLabel": GLOBAL_CONFIG.oidc.button_label,
+                "autoRedirect": GLOBAL_CONFIG.oidc.auto_redirect,
+                "localLoginEnabled": GLOBAL_CONFIG.oidc.allow_local_login,
             },
             "jellyfin": {
                 "enabled": false,
@@ -259,15 +273,6 @@ async fn head_user(
     }
 }
 
-fn extract_basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let b64 = raw.strip_prefix("Basic ")?;
-    let decoded = STANDARD.decode(b64.trim()).ok()?;
-    let text = String::from_utf8(decoded).ok()?;
-    let (u, p) = text.split_once(':')?;
-    Some((u.to_string(), p.to_string()))
-}
-
 #[derive(Debug, Deserialize)]
 struct GetUserQuery {
     raw: Option<String>,
@@ -278,17 +283,20 @@ async fn get_user(
     headers: HeaderMap,
     Query(q): Query<GetUserQuery>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let (uuid, password) = extract_basic_auth(&headers).ok_or_else(|| {
-        ApiError::with_message(
-            ErrorCode::MissingRequiredFields,
-            "Authorization header (Basic) is required",
-        )
-    })?;
-    let user_data = if q.raw.as_deref() == Some("true") {
+    let (uuid, password) = resolve_config_credentials(&state, &headers, false)
+        .await?
+        .ok_or_else(|| {
+            ApiError::with_message(
+                ErrorCode::MissingRequiredFields,
+                "Authorization header (Basic) or config session is required",
+            )
+        })?;
+    let mut user_data = if q.raw.as_deref() == Some("true") {
         state.db.get_user(&uuid, &password).await?
     } else {
         state.load_effective_user(&uuid, &password).await?
     };
+    user_data.access_key = None;
     let encrypted_password = encrypt_string(&password, Some(&GLOBAL_CONFIG.secret_key))?;
     Ok(ApiResponse::ok(json!({
         "userData": user_data,
@@ -306,8 +314,24 @@ struct UserMutationRequest {
 
 async fn create_user(
     State(state): State<AppState>,
-    Json(req): Json<UserMutationRequest>,
+    headers: HeaderMap,
+    Json(mut req): Json<UserMutationRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
+    let session = attach_session(&headers);
+    if get_config_access_key().is_some() {
+        let user = session.as_ref().ok_or_else(|| {
+            ServerError(ApiError::new(ErrorCode::Unauthorized))
+        })?;
+        if !aiostreams_core::session_has_permission(user, Permission::CreateConfig) {
+            return Err(ServerError(ApiError::with_message(
+                ErrorCode::Forbidden,
+                "Your account is not allowed to create configurations",
+            )));
+        }
+    }
+    inject_access_key(session.as_ref(), &mut req.config);
+    assert_config_access_key(&req.config)?;
+
     let password = req.password.as_deref().ok_or_else(|| {
         ApiError::with_message(ErrorCode::MissingRequiredFields, "password is required")
     })?;
@@ -318,9 +342,10 @@ async fn create_user(
 async fn update_user(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<UserMutationRequest>,
+    Json(mut req): Json<UserMutationRequest>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let (uuid, password) = match extract_basic_auth(&headers) {
+    let session = attach_session(&headers);
+    let (uuid, password) = match resolve_config_credentials(&state, &headers, false).await? {
         Some(creds) => creds,
         None => {
             let u = req.uuid.clone().ok_or_else(|| {
@@ -332,7 +357,10 @@ async fn update_user(
             (u, p)
         }
     };
-    let updated = state.db.update_user(&uuid, &password, req.config).await?;
+    inject_access_key(session.as_ref(), &mut req.config);
+    assert_config_access_key(&req.config)?;
+    let mut updated = state.db.update_user(&uuid, &password, req.config).await?;
+    updated.access_key = None;
     Ok(ApiResponse::ok(json!({
         "uuid": uuid,
         "userData": updated,
@@ -343,7 +371,7 @@ async fn delete_user(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ServerError> {
-    let (uuid, password) = extract_basic_auth(&headers).ok_or_else(|| {
+    let (uuid, password) = parse_basic_auth(&headers).ok_or_else(|| {
         ApiError::with_message(
             ErrorCode::MissingRequiredFields,
             "Authorization header (Basic) is required",
@@ -351,6 +379,140 @@ async fn delete_user(
     })?;
     state.db.delete_user(&uuid, &password).await?;
     Ok(ApiResponse::<Value>::ok_detail("User deleted", None))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateConfigSessionRequest {
+    remember: Option<bool>,
+}
+
+async fn create_user_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<CreateConfigSessionRequest>>,
+) -> Result<Response, ServerError> {
+    if !GLOBAL_CONFIG.config_sessions_enabled {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::Forbidden,
+            "Remembered sign-ins are disabled on this instance",
+        )));
+    }
+    let (uuid, password) = parse_basic_auth(&headers).ok_or_else(|| {
+        ApiError::with_message(
+            ErrorCode::MissingRequiredFields,
+            "Authorization header (Basic) is required",
+        )
+    })?;
+    state.db.verify_user(&uuid, &password).await?;
+
+    if let Some(prev) = read_cookie(&headers, CONFIG_SESSION_COOKIE) {
+        let _ = state.db.delete_config_session(&prev).await;
+    }
+
+    let remember = body.and_then(|b| b.0.remember).unwrap_or(false);
+    let sess = state
+        .db
+        .create_config_session(
+            &uuid,
+            &password,
+            remember,
+            GLOBAL_CONFIG.config_session_ttl_seconds,
+            GLOBAL_CONFIG.config_session_max_ttl_seconds,
+        )
+        .await?;
+
+    let mut resp_headers = HeaderMap::new();
+    set_config_session_cookie(
+        &headers,
+        &mut resp_headers,
+        &sess.token,
+        sess.remembered,
+        sess.expires_at,
+    );
+
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        ApiResponse::ok_detail(
+            "Session created successfully",
+            Some(json!({
+                "uuid": sess.uuid,
+                "remembered": sess.remembered,
+                "expiresAt": sess.expires_at,
+            })),
+        ),
+    )
+        .into_response())
+}
+
+async fn delete_user_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    if let Some(tok) = read_cookie(&headers, CONFIG_SESSION_COOKIE) {
+        let _ = state.db.delete_config_session(&tok).await;
+    }
+    let mut resp_headers = HeaderMap::new();
+    clear_config_session_cookie(&mut resp_headers);
+    Ok((StatusCode::NO_CONTENT, resp_headers).into_response())
+}
+
+async fn delete_all_user_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ServerError> {
+    let (uuid, password) = resolve_config_credentials(&state, &headers, false)
+        .await?
+        .ok_or_else(|| {
+            ApiError::with_message(
+                ErrorCode::MissingRequiredFields,
+                "Authorization header (Basic) or a session is required",
+            )
+        })?;
+    state.db.verify_user(&uuid, &password).await?;
+    let count = state.db.delete_all_config_sessions(&uuid).await?;
+    let mut resp_headers = HeaderMap::new();
+    clear_config_session_cookie(&mut resp_headers);
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        ApiResponse::ok_detail("Signed out on all devices", Some(json!({ "count": count }))),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangePasswordRequest {
+    new_password: Option<String>,
+}
+
+async fn change_user_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Result<Response, ServerError> {
+    let (uuid, old_password) = parse_basic_auth(&headers).ok_or_else(|| {
+        ApiError::with_message(
+            ErrorCode::MissingRequiredFields,
+            "Authorization header (Basic) is required",
+        )
+    })?;
+    let new_password = req.new_password.as_deref().ok_or_else(|| {
+        ApiError::with_message(ErrorCode::MissingRequiredFields, "newPassword is required")
+    })?;
+    let creds = state
+        .db
+        .change_user_password(&uuid, &old_password, new_password)
+        .await?;
+    let mut resp_headers = HeaderMap::new();
+    clear_config_session_cookie(&mut resp_headers);
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        ApiResponse::ok_detail("Password changed successfully", Some(creds)),
+    )
+        .into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -623,8 +785,12 @@ struct ProxyIpQuery {
 
 async fn proxy_public_ip(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<ProxyIpQuery>,
 ) -> Result<impl IntoResponse, ServerError> {
+    if GLOBAL_CONFIG.auth_required {
+        let _ = require_permission_api(&headers, Permission::Proxy)?;
+    }
     let cfg = StreamProxyConfig {
         enabled: Some(true),
         id: q.id,
@@ -647,7 +813,7 @@ async fn resolve_user_data_from_inputs(
     if let Some(ud) = user_data {
         return Ok(ud);
     }
-    if let Some((u, p)) = extract_basic_auth(headers) {
+    if let Some((u, p)) = parse_basic_auth(headers) {
         return state
             .load_effective_user(&u, &p)
             .await
@@ -1060,7 +1226,7 @@ async fn nab_handler(
 
     let (uuid, pass) = match (q.uuid, q.password.or(q.apikey)) {
         (Some(u), Some(p)) => (u, p),
-        _ => extract_basic_auth(&headers).ok_or_else(|| {
+        _ => parse_basic_auth(&headers).ok_or_else(|| {
             ApiError::with_message(
                 ErrorCode::Unauthorized,
                 "Provide uuid + password/apikey or Basic auth",

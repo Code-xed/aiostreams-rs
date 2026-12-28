@@ -92,6 +92,15 @@ impl Database {
                 value_json TEXT NOT NULL,
                 expires_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS config_sessions (
+                token TEXT PRIMARY KEY,
+                uuid TEXT NOT NULL,
+                encrypted_password TEXT NOT NULL,
+                remembered INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                max_expires_at INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
@@ -378,4 +387,188 @@ impl Database {
         .await
         .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?
     }
+
+    pub async fn verify_user(&self, uuid: &str, password: &str) -> Result<(), ApiError> {
+        let _ = self.get_user(uuid, password).await?;
+        Ok(())
+    }
+
+    pub async fn create_config_session(
+        &self,
+        uuid: &str,
+        password: &str,
+        remember: bool,
+        ttl_secs: u64,
+        max_ttl_secs: u64,
+    ) -> Result<ConfigSessionRecord, ApiError> {
+        use rand::RngCore;
+        let mut raw = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut raw);
+        let token = hex::encode(raw);
+        let encrypted_password = encrypt_string(password, None)?;
+        let now_ms = Utc::now().timestamp_millis();
+        let expires_at = now_ms + (ttl_secs as i64) * 1000;
+        let max_expires_at = now_ms + (max_ttl_secs as i64) * 1000;
+
+        let conn = Arc::clone(&self.conn);
+        let tok_c = token.clone();
+        let uuid_c = uuid.to_string();
+        let ep_c = encrypted_password.clone();
+        task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
+            guard
+                .execute(
+                    "INSERT INTO config_sessions (token, uuid, encrypted_password, remembered, created_at, expires_at, max_expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![tok_c, uuid_c, ep_c, i32::from(remember), now_ms, expires_at, max_expires_at],
+                )
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
+            Ok::<_, ApiError>(())
+        })
+        .await
+        .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))??;
+
+        Ok(ConfigSessionRecord {
+            token,
+            uuid: uuid.to_string(),
+            remembered: remember,
+            expires_at,
+        })
+    }
+
+    pub async fn resolve_config_session(
+        &self,
+        token: &str,
+        ttl_secs: u64,
+    ) -> Result<Option<(String, String)>, ApiError> {
+        let now_ms = Utc::now().timestamp_millis();
+        let conn = Arc::clone(&self.conn);
+        let tok = token.to_string();
+        let row: Option<(String, String, i64, i64)> = task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
+            guard
+                .query_row(
+                    "SELECT uuid, encrypted_password, expires_at, max_expires_at FROM config_sessions WHERE token = ?1",
+                    params![tok],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))
+        })
+        .await
+        .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))??;
+
+        let Some((uuid, enc_pw, exp, max_exp)) = row else {
+            return Ok(None);
+        };
+        if now_ms > exp || now_ms > max_exp {
+            let _ = self.delete_config_session(token).await;
+            return Ok(None);
+        }
+
+        let new_exp = (now_ms + (ttl_secs as i64) * 1000).min(max_exp);
+        let conn2 = Arc::clone(&self.conn);
+        let tok2 = token.to_string();
+        drop(task::spawn_blocking(move || {
+            if let Ok(guard) = conn2.lock() {
+                let _ = guard.execute(
+                    "UPDATE config_sessions SET expires_at = ?1 WHERE token = ?2",
+                    params![new_exp, tok2],
+                );
+            }
+        }));
+
+        let plain = decrypt_string(&enc_pw, None)?;
+        Ok(Some((uuid, plain)))
+    }
+
+    pub async fn delete_config_session(&self, token: &str) -> Result<(), ApiError> {
+        let conn = Arc::clone(&self.conn);
+        let tok = token.to_string();
+        task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
+            guard
+                .execute("DELETE FROM config_sessions WHERE token = ?1", params![tok])
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
+            Ok::<_, ApiError>(())
+        })
+        .await
+        .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?
+    }
+
+    pub async fn delete_all_config_sessions(&self, uuid: &str) -> Result<usize, ApiError> {
+        let conn = Arc::clone(&self.conn);
+        let u = uuid.to_string();
+        task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
+            guard
+                .execute("DELETE FROM config_sessions WHERE uuid = ?1", params![u])
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))
+        })
+        .await
+        .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?
+    }
+
+    pub async fn change_user_password(
+        &self,
+        uuid: &str,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<CreatedUserCredentials, ApiError> {
+        if new_password.len() < 6 {
+            return Err(ApiError::new(ErrorCode::UserNewPasswordTooShort));
+        }
+        let user_data = self.get_user(uuid, old_password).await?;
+        let new_encrypted_password = encrypt_string(new_password, None)?;
+        let password_hash = get_text_hash(new_password)?;
+        let (key, salt) = derive_key(new_password, None);
+        let mut updated = user_data;
+        updated.uuid = Some(uuid.to_string());
+        updated.encrypted_password = Some(new_encrypted_password.clone());
+        let config_json = serde_json::to_string(&updated)
+            .map_err(|e| ApiError::with_message(ErrorCode::UserInvalidConfig, e.to_string()))?;
+        let encrypted_config = encrypt_string(&config_json, Some(&key))?;
+        let now = Utc::now().to_rfc3339();
+
+        let conn = Arc::clone(&self.conn);
+        let u = uuid.to_string();
+        task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
+            guard
+                .execute(
+                    "UPDATE users SET password_hash = ?1, config_salt = ?2, encrypted_config = ?3, updated_at = ?4 WHERE uuid = ?5",
+                    params![password_hash, salt, encrypted_config, now, u],
+                )
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
+            guard
+                .execute("DELETE FROM config_sessions WHERE uuid = ?1", params![u])
+                .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
+            Ok::<_, ApiError>(())
+        })
+        .await
+        .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))??;
+
+        Ok(CreatedUserCredentials {
+            uuid: uuid.to_string(),
+            encrypted_password: new_encrypted_password,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSessionRecord {
+    pub token: String,
+    pub uuid: String,
+    pub remembered: bool,
+    pub expires_at: i64,
 }

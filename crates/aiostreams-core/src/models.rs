@@ -574,6 +574,8 @@ pub struct UserData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_config: Option<ParentConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<bool>,

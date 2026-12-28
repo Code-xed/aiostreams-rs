@@ -789,3 +789,115 @@ fn test_app_config_env_validation() {
     let cfg3 = AppConfig::from_env().expect("SESSION_SECRET alias");
     assert!(!cfg3.secret_key_auto_generated);
 }
+
+#[test]
+fn test_auth_sessions_and_oidc_helpers() {
+    use aiostreams_core::auth::{
+        decode_signed_payload, encode_signed_payload, issue_session, normalise_groups,
+        parse_credential, resolve_oidc_permissions, sanitise_next_path, sanitise_oidc_username,
+        session_has_permission, verify_session, Permission, SessionSource,
+    };
+
+    // Signed payload roundtrip & tamper rejection
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct Blob {
+        x: String,
+    }
+    let tok = encode_signed_payload(&Blob {
+        x: "hello".to_string(),
+    })
+    .expect("sign payload");
+    let decoded: Blob = decode_signed_payload(Some(&tok)).expect("verify payload");
+    assert_eq!(decoded.x, "hello");
+    assert!(decode_signed_payload::<Blob>(Some(&format!("{tok}tampered"))).is_none());
+
+    // OIDC stateless session preserves explicit permissions (including empty login-only)
+    let oidc_tok = issue_session(
+        "sso:alice",
+        Some(vec![Permission::Proxy, Permission::CreateConfig]),
+        SessionSource::Oidc,
+    )
+    .expect("issue oidc session");
+    let session = verify_session(Some(&oidc_tok)).expect("verify oidc session");
+    assert_eq!(session.username, "sso:alice");
+    assert!(!session.is_admin);
+    assert!(session_has_permission(&session, Permission::Proxy));
+    assert!(!session_has_permission(&session, Permission::Admin));
+
+    // OIDC permissions & path/username sanitisation
+    let mut group_map = HashMap::new();
+    group_map.insert("ops".to_string(), "admin".to_string());
+    group_map.insert("viewers".to_string(), "proxy|createConfig".to_string());
+    let perms_ops = resolve_oidc_permissions(&["ops".to_string()], &group_map, "")
+        .expect("ops admin permissions");
+    assert!(perms_ops.contains(&Permission::Admin));
+    assert!(perms_ops.contains(&Permission::Webdav));
+    assert!(resolve_oidc_permissions(&["unknown".to_string()], &group_map, "").is_none());
+    let none_perms = resolve_oidc_permissions(&["unknown".to_string()], &group_map, "none")
+        .expect("explicit none");
+    assert!(none_perms.is_empty());
+
+    assert_eq!(
+        sanitise_next_path(Some("/dashboard/logs"), "/"),
+        "/dashboard/logs"
+    );
+    assert_eq!(sanitise_next_path(Some("//evil.com"), "/"), "/");
+    assert_eq!(sanitise_next_path(Some("https://evil.com"), "/"), "/");
+    assert_eq!(
+        sanitise_oidc_username(Some(&serde_json::json!("bob")), "sso:"),
+        Some("sso:bob".to_string())
+    );
+    assert_eq!(
+        normalise_groups(Some(&serde_json::json!("a b,c"))),
+        vec!["a".to_string(), "b".to_string(), "c".to_string()]
+    );
+    assert_eq!(
+        parse_credential(Some("alice:pw")).as_ref(),
+        Some(&("alice".to_string(), "pw".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn test_db_config_sessions_and_password_change() {
+    let db = Database::open(":memory:").expect("open db");
+    let creds = db
+        .create_user(
+            UserData {
+                addon_name: Some("Session Test".to_string()),
+                ..Default::default()
+            },
+            "initialpass1",
+        )
+        .await
+        .expect("create user");
+
+    db.verify_user(&creds.uuid, "initialpass1")
+        .await
+        .expect("verify password");
+    let sess = db
+        .create_config_session(&creds.uuid, "initialpass1", true, 3600, 7200)
+        .await
+        .expect("create config session");
+    let resolved = db
+        .resolve_config_session(&sess.token, 3600)
+        .await
+        .expect("resolve config session")
+        .expect("session active");
+    assert_eq!(resolved.0, creds.uuid);
+    assert_eq!(resolved.1, "initialpass1");
+
+    let new_creds = db
+        .change_user_password(&creds.uuid, "initialpass1", "newpass456")
+        .await
+        .expect("change password");
+    assert!(db
+        .resolve_config_session(&sess.token, 3600)
+        .await
+        .expect("query after pw change")
+        .is_none());
+    let reloaded = db
+        .get_user(&new_creds.uuid, "newpass456")
+        .await
+        .expect("get user with new password");
+    assert_eq!(reloaded.addon_name.as_deref(), Some("Session Test"));
+}

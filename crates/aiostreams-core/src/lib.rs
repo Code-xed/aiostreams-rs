@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod builtins;
 pub mod cache;
 pub mod config;
@@ -22,6 +23,10 @@ pub mod templates;
 pub mod transformers;
 pub mod wrapper;
 
+pub use auth::{
+    assert_config_access_key, get_config_access_key, issue_session, session_has_permission,
+    validate_credentials, verify_session, Permission, SessionSource, SessionUser,
+};
 pub use config::{AppConfig, ConfigStartupError, GLOBAL_CONFIG};
 pub use db::Database;
 pub use engine::{AioStreams, AioStreamsOptions};

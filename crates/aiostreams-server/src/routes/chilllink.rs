@@ -2,6 +2,7 @@ use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Json, Router};
 
+use aiostreams_core::assert_config_access_key;
 use aiostreams_core::constants::AIOSTREAMS_VERSION;
 use aiostreams_core::transformers::{
     transform_chill_link_streams, ChillLinkManifest, ChillLinkStreamsResponse,
@@ -21,6 +22,7 @@ async fn manifest(
     Path((uuid, encrypted_password)): Path<(String, String)>,
 ) -> Result<Json<ChillLinkManifest>, ServerError> {
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
+    assert_config_access_key(&user_data)?;
     Ok(Json(ChillLinkManifest {
         id: format!("{}.{}", GLOBAL_CONFIG.addon_id, user_data.scope_id_suffix()),
         name: user_data
@@ -40,6 +42,7 @@ async fn streams(
 ) -> Result<Json<ChillLinkStreamsResponse>, ServerError> {
     let id = id_json.trim_end_matches(".json");
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
+    assert_config_access_key(&user_data)?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let resp = engine.get_streams(id, &media_type).await?;

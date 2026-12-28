@@ -1,9 +1,10 @@
-use axum::extract::{Path, State};
+use axum::extract::{OriginalUri, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 
+use aiostreams_core::assert_config_access_key;
 use aiostreams_core::constants::AIOSTREAMS_VERSION;
 use aiostreams_core::{
     AioStreams, AioStreamsOptions, ApiError, CatalogResponse, ErrorCode, Manifest,
@@ -11,6 +12,7 @@ use aiostreams_core::{
     TransformStreamOptions, UserData, GLOBAL_CONFIG,
 };
 
+use crate::auth_middleware::require_session_if_auth_required;
 use crate::state::{AppState, ServerError};
 
 pub fn router() -> Router<AppState> {
@@ -81,7 +83,14 @@ pub async fn serve_spa_or_fallback(frontend_dir: Option<&std::path::Path>) -> Re
     .into_response()
 }
 
-async fn configure_page(State(state): State<AppState>) -> Response {
+async fn configure_page(
+    State(state): State<AppState>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_session_if_auth_required(&headers, uri.path()) {
+        return resp;
+    }
     serve_spa_or_fallback(state.frontend_dir.as_deref()).await
 }
 
@@ -101,6 +110,7 @@ async fn auth_manifest(
     Path((uuid, encrypted_password)): Path<(String, String)>,
 ) -> Result<Json<Manifest>, ServerError> {
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
+    assert_config_access_key(&user_data)?;
     let mut engine = AioStreams::new(
         user_data.clone(),
         AioStreamsOptions {
@@ -194,6 +204,7 @@ async fn auth_stream(
 ) -> Result<Json<aiostreams_core::AioStreamResponse>, ServerError> {
     let id = id_json.trim_end_matches(".json");
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
+    assert_config_access_key(&user_data)?;
     let transformer = StremioTransformer::new(user_data.clone());
 
     let provide_stream_data = match GLOBAL_CONFIG.provide_stream_data {
@@ -248,6 +259,7 @@ async fn auth_catalog_simple(
     Path((uuid, encrypted_password, media_type, id_or_extras)): Path<(String, String, String, String)>,
 ) -> Result<Json<CatalogResponse>, ServerError> {
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
+    assert_config_access_key(&user_data)?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let id = id_or_extras.trim_end_matches(".json");
@@ -266,6 +278,7 @@ async fn auth_catalog_extras(
     )>,
 ) -> Result<Json<CatalogResponse>, ServerError> {
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
+    assert_config_access_key(&user_data)?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let extras = extras_json.trim_end_matches(".json");
@@ -278,6 +291,7 @@ async fn auth_meta(
     Path((uuid, encrypted_password, media_type, id_json)): Path<(String, String, String, String)>,
 ) -> Result<Json<MetaResponse>, ServerError> {
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
+    assert_config_access_key(&user_data)?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let id = id_json.trim_end_matches(".json");
@@ -290,6 +304,7 @@ async fn auth_subtitles_simple(
     Path((uuid, encrypted_password, media_type, id_or_extras)): Path<(String, String, String, String)>,
 ) -> Result<Json<SubtitleResponse>, ServerError> {
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
+    assert_config_access_key(&user_data)?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let id = id_or_extras.trim_end_matches(".json");
@@ -308,6 +323,7 @@ async fn auth_subtitles_extras(
     )>,
 ) -> Result<Json<SubtitleResponse>, ServerError> {
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
+    assert_config_access_key(&user_data)?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let extras = extras_json.trim_end_matches(".json");
@@ -320,6 +336,7 @@ async fn auth_addon_catalog(
     Path((uuid, encrypted_password, media_type, id_json)): Path<(String, String, String, String)>,
 ) -> Result<Json<aiostreams_core::AddonCatalogResponse>, ServerError> {
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
+    assert_config_access_key(&user_data)?;
     let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
     engine.initialise().await?;
     let id = id_json.trim_end_matches(".json");

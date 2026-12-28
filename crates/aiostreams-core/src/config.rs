@@ -11,6 +11,25 @@ use thiserror::Error;
 pub struct ConfigStartupError(pub String);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcConfig {
+    pub enabled: bool,
+    pub issuer: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub scopes: Vec<String>,
+    pub username_claim: String,
+    pub link_by_username: bool,
+    pub username_prefix: String,
+    pub groups_claim: String,
+    pub group_permissions: HashMap<String, String>,
+    pub default_permissions: String,
+    pub allow_local_login: bool,
+    pub button_label: String,
+    pub auto_redirect: bool,
+    pub allow_insecure_requests: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub port: u16,
     pub base_url: String,
@@ -36,6 +55,16 @@ pub struct AppConfig {
     pub enable_nab_api: bool,
     pub provide_stream_data: Option<bool>,
     pub auth_users: HashMap<String, String>,
+    pub auth_permissions: HashMap<String, Vec<String>>,
+    pub auth_admins: Vec<String>,
+    pub auth_proxy: Vec<String>,
+    pub auth_required: bool,
+    pub config_access_key: Option<String>,
+    pub session_ttl_seconds: u64,
+    pub config_sessions_enabled: bool,
+    pub config_session_ttl_seconds: u64,
+    pub config_session_max_ttl_seconds: u64,
+    pub oidc: OidcConfig,
     pub stremthru_url: Option<String>,
     pub mediaflow_url: Option<String>,
     pub tmdb_api_key: Option<String>,
@@ -138,6 +167,53 @@ impl AppConfig {
         });
 
         let auth_users = parse_auth_users(&env_opt("AIOSTREAMS_AUTH").unwrap_or_default());
+        let auth_permissions =
+            parse_auth_permissions(&env_opt("AIOSTREAMS_AUTH_PERMISSIONS").unwrap_or_default())?;
+        let auth_admins = parse_csv(&env_opt("AIOSTREAMS_AUTH_ADMINS").unwrap_or_default());
+        let auth_proxy = parse_csv(&env_opt("AIOSTREAMS_AUTH_PROXY").unwrap_or_default());
+        let auth_required = env_bool("AIOSTREAMS_AUTH_REQUIRED", false);
+        let config_access_key = resolve_config_access_key(auth_required, &sqlite_target);
+        let session_ttl_seconds = env_u64("SESSION_TTL_SECONDS", 86_400).max(60);
+        let config_sessions_enabled = env_bool("CONFIG_SESSIONS_ENABLED", true);
+        let config_session_ttl_seconds = env_u64("CONFIG_SESSION_TTL_SECONDS", 2_592_000).max(60);
+        let config_session_max_ttl_seconds =
+            env_u64("CONFIG_SESSION_MAX_TTL_SECONDS", 7_776_000).max(60);
+
+        let oidc = OidcConfig {
+            enabled: env_bool("AIOSTREAMS_OIDC_ENABLED", false),
+            issuer: env_opt("AIOSTREAMS_OIDC_ISSUER"),
+            client_id: env_opt("AIOSTREAMS_OIDC_CLIENT_ID"),
+            client_secret: env_opt("AIOSTREAMS_OIDC_CLIENT_SECRET"),
+            scopes: env_opt("AIOSTREAMS_OIDC_SCOPES")
+                .map(|s| {
+                    s.split([',', ' '])
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    vec![
+                        "openid".to_string(),
+                        "profile".to_string(),
+                        "email".to_string(),
+                    ]
+                }),
+            username_claim: env_opt("AIOSTREAMS_OIDC_USERNAME_CLAIM")
+                .unwrap_or_else(|| "preferred_username".to_string()),
+            link_by_username: env_bool("AIOSTREAMS_OIDC_LINK_BY_USERNAME", false),
+            username_prefix: env_opt("AIOSTREAMS_OIDC_USERNAME_PREFIX").unwrap_or_default(),
+            groups_claim: env_opt("AIOSTREAMS_OIDC_GROUPS_CLAIM")
+                .unwrap_or_else(|| "groups".to_string()),
+            group_permissions: parse_oidc_group_permissions(
+                &env_opt("AIOSTREAMS_OIDC_GROUP_PERMISSIONS").unwrap_or_default(),
+            ),
+            default_permissions: env_opt("AIOSTREAMS_OIDC_DEFAULT_PERMISSIONS").unwrap_or_default(),
+            allow_local_login: env_bool("AIOSTREAMS_OIDC_ALLOW_LOCAL_LOGIN", true),
+            button_label: env_opt("AIOSTREAMS_OIDC_BUTTON_LABEL")
+                .unwrap_or_else(|| "Sign in with SSO".to_string()),
+            auto_redirect: env_bool("AIOSTREAMS_OIDC_AUTO_REDIRECT", false),
+            allow_insecure_requests: env_bool("AIOSTREAMS_OIDC_ALLOW_INSECURE_REQUESTS", false),
+        };
 
         let stremthru_url = env_opt("STREMTHRU_URL").map(|s| s.trim_end_matches('/').to_string());
         let mediaflow_url = env_opt("MEDIAFLOW_URL").map(|s| s.trim_end_matches('/').to_string());
@@ -170,6 +246,16 @@ impl AppConfig {
             enable_nab_api,
             provide_stream_data,
             auth_users,
+            auth_permissions,
+            auth_admins,
+            auth_proxy,
+            auth_required,
+            config_access_key,
+            session_ttl_seconds,
+            config_sessions_enabled,
+            config_session_ttl_seconds,
+            config_session_max_ttl_seconds,
+            oidc,
             stremthru_url,
             mediaflow_url,
             tmdb_api_key,
@@ -224,8 +310,6 @@ fn resolve_secret_key(sqlite_path: &str) -> Result<([u8; 32], bool), ConfigStart
         return Ok(([0x42u8; 32], true));
     }
 
-    // Persist an auto-generated key next to the SQLite database so container restarts
-    // do not invalidate existing encrypted user credentials and playback tokens.
     if sqlite_path != ":memory:" {
         if let Some(parent) = Path::new(sqlite_path).parent() {
             let key_file = if parent.as_os_str().is_empty() {
@@ -253,6 +337,49 @@ fn resolve_secret_key(sqlite_path: &str) -> Result<([u8; 32], bool), ConfigStart
     Ok((arr, true))
 }
 
+fn resolve_config_access_key(auth_required: bool, sqlite_path: &str) -> Option<String> {
+    if let Some(key) = env_opt("CONFIG_ACCESS_KEY") {
+        return Some(key);
+    }
+    if let Some(legacy) = env_opt("ADDON_PASSWORD") {
+        if let Some(first) = legacy.split(',').map(|p| p.trim()).find(|p| !p.is_empty()) {
+            return Some(first.to_string());
+        }
+    }
+    if !auth_required {
+        return None;
+    }
+    if cfg!(test) {
+        return Some("test-config-access-key".to_string());
+    }
+    if sqlite_path != ":memory:" {
+        if let Some(parent) = Path::new(sqlite_path).parent() {
+            let key_file = if parent.as_os_str().is_empty() {
+                Path::new(".config_access_key").to_path_buf()
+            } else {
+                parent.join(".config_access_key")
+            };
+            if let Ok(existing) = std::fs::read_to_string(&key_file) {
+                let trimmed = existing.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+            let mut bytes = [0u8; 24];
+            rand::rngs::OsRng.fill_bytes(&mut bytes);
+            let generated = hex::encode(bytes);
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&key_file, &generated);
+            return Some(generated);
+        }
+    }
+    let mut bytes = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    Some(hex::encode(bytes))
+}
+
 fn env_opt(key: &str) -> Option<String> {
     env::var(key)
         .ok()
@@ -278,6 +405,13 @@ fn env_u64(key: &str, default: u64) -> u64 {
     env_opt(key).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+fn parse_csv(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn parse_auth_users(raw: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for entry in raw.split([',', ';']) {
@@ -290,6 +424,65 @@ fn parse_auth_users(raw: &str) -> HashMap<String, String> {
             let p = pass.trim();
             if !u.is_empty() && !p.is_empty() {
                 map.insert(u.to_string(), p.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn parse_auth_permissions(
+    raw: &str,
+) -> Result<HashMap<String, Vec<String>>, ConfigStartupError> {
+    let mut map = HashMap::new();
+    for entry in raw.split([',', ';']) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((user, spec)) = trimmed.split_once('=') else {
+            return Err(ConfigStartupError(format!(
+                "Invalid AIOSTREAMS_AUTH_PERMISSIONS entry '{trimmed}'; expected user=perm1|perm2"
+            )));
+        };
+        let u = user.trim();
+        let s = spec.trim();
+        if u.is_empty() {
+            return Err(ConfigStartupError(format!(
+                "Empty username in AIOSTREAMS_AUTH_PERMISSIONS entry '{trimmed}'"
+            )));
+        }
+        if s.eq_ignore_ascii_case("none") || s.is_empty() {
+            map.insert(u.to_string(), Vec::new());
+            continue;
+        }
+        let perms: Vec<String> = s
+            .split('|')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        map.insert(u.to_string(), perms);
+    }
+    Ok(map)
+}
+
+fn parse_oidc_group_permissions(raw: &str) -> HashMap<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return HashMap::new();
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(trimmed) {
+            return parsed;
+        }
+    }
+    let mut map = HashMap::new();
+    for entry in trimmed.split(',') {
+        let e = entry.trim();
+        if let Some((group, spec)) = e.split_once('=') {
+            let g = group.trim();
+            let s = spec.trim();
+            if !g.is_empty() {
+                map.insert(g.to_string(), s.to_string());
             }
         }
     }

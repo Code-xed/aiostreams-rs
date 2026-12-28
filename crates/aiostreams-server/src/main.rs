@@ -1,8 +1,9 @@
+mod auth_middleware;
 mod routes;
 mod state;
 
-use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::extract::{OriginalUri, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::Router;
@@ -34,6 +35,17 @@ fn detect_frontend_dir() -> Option<PathBuf> {
 }
 
 async fn spa_page(State(state): State<AppState>) -> Response {
+    serve_spa_or_fallback(state.frontend_dir.as_deref()).await
+}
+
+async fn dashboard_page(
+    State(state): State<AppState>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = auth_middleware::require_session_or_redirect(&headers, uri.path()) {
+        return resp;
+    }
     serve_spa_or_fallback(state.frontend_dir.as_deref()).await
 }
 
@@ -120,8 +132,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/splashscreen", get(spa_page))
         .route("/oauth/callback/gdrive", get(spa_page))
         .route("/party/join", get(spa_page))
-        .route("/dashboard", get(spa_page))
-        .route("/dashboard/{*rest}", get(spa_page))
+        .route("/dashboard", get(dashboard_page))
+        .route("/dashboard/{*rest}", get(dashboard_page))
         .route("/logo.png", get(logo_handler))
         .nest(&api_prefix, routes::api::router())
         .nest("/stremio", routes::stremio::router())
