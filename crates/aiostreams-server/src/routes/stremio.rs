@@ -19,6 +19,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/manifest.json", get(public_manifest))
         .route("/configure", get(configure_page))
+        .route("/configure/", get(configure_page))
         .route("/stream/{media_type}/{id_json}", get(public_stream))
         .route("/{uuid}/{encrypted_password}/manifest.json", get(auth_manifest))
         .route("/{uuid}/{encrypted_password}/configure", get(configure_page))

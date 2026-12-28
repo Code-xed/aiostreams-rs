@@ -86,10 +86,7 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn api_not_found() -> impl IntoResponse {
-    (
-        StatusCode::NOT_FOUND,
-        ApiResponse::<Value>::ok_detail("Not Found", None),
-    )
+    ServerError(ApiError::new(ErrorCode::NotFound))
 }
 
 async fn health(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {

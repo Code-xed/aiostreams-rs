@@ -51,14 +51,17 @@ pub fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 pub fn is_secure_request(headers: &HeaderMap) -> bool {
-    if GLOBAL_CONFIG.base_url.starts_with("https://") {
-        return true;
-    }
-    headers
+    let forwarded_proto = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.eq_ignore_ascii_case("https"))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let forwarded_ssl = headers
+        .get("x-forwarded-ssl")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("on"))
+        .unwrap_or(false);
+    forwarded_proto || forwarded_ssl
 }
 
 fn format_cookie(

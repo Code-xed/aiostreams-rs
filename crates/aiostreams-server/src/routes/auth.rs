@@ -44,15 +44,21 @@ async fn login(
             "Password login is disabled on this instance",
         )));
     }
-    let (Some(username), Some(password)) = (req.username, req.password) else {
+    let (Some(raw_username), Some(password)) = (req.username, req.password) else {
         return Err(ServerError(ApiError::with_message(
             ErrorCode::MissingRequiredFields,
             "username and password are required",
         )));
     };
+    let username = raw_username.trim().to_string();
 
     if !validate_credentials(&username, &password) {
-        tracing::warn!(username = %username, "Failed login attempt");
+        tracing::warn!(
+            username = %username,
+            configured_users = GLOBAL_CONFIG.auth_users.len(),
+            user_exists = GLOBAL_CONFIG.auth_users.contains_key(&username),
+            "Failed login attempt"
+        );
         return Err(ServerError(ApiError::with_message(
             ErrorCode::Unauthorized,
             "Invalid username or password",

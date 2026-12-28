@@ -380,10 +380,22 @@ fn resolve_config_access_key(auth_required: bool, sqlite_path: &str) -> Option<S
     Some(hex::encode(bytes))
 }
 
+fn strip_matching_quotes(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        s[1..s.len() - 1].trim()
+    } else {
+        s
+    }
+}
+
 fn env_opt(key: &str) -> Option<String> {
     env::var(key)
         .ok()
-        .map(|v| v.trim().to_string())
+        .map(|v| strip_matching_quotes(v.trim()).to_string())
         .filter(|v| !v.is_empty())
 }
 
@@ -415,7 +427,7 @@ fn parse_csv(raw: &str) -> Vec<String> {
 fn parse_auth_users(raw: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for entry in raw.split([',', ';']) {
-        let trimmed = entry.trim();
+        let trimmed = strip_matching_quotes(entry.trim());
         if trimmed.is_empty() {
             continue;
         }
