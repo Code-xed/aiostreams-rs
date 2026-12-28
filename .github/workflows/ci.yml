@@ -122,6 +122,9 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3001/api/v1/user/variants/evaluate -H 'Content-Type: application/json' -d '{}')" = "400"
           curl -fsS -b /tmp/cookies.txt -X POST http://127.0.0.1:3001/api/v1/dashboard/arr/repairs/run -H 'Content-Type: application/json' -d '{}' | grep -q '"checked"'
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/blocklist | grep -q '"github-gist"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/blocklist/entries | grep -q '"entries"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/torrents/activity | grep -q '"totals"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/torrents/live | grep -q '"data":null'
           curl -fsS -b /tmp/cookies.txt -o /dev/null http://127.0.0.1:3001/api/v1/dashboard/blocklist/export
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info | grep -q '"eligible"'
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info/live | grep -q '"limits"'

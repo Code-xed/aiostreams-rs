@@ -108,7 +108,7 @@ pub struct MediaInfoProber {
     recent: DashMap<String, Instant>,
     lookups: Mutex<VecDeque<LookupHour>>,
     semaphore: OnceLock<Arc<Semaphore>>,
-    db: OnceLock<Arc<Database>>,
+    db: OnceLock<Database>,
     events: broadcast::Sender<Option<String>>,
     ffprobe_missing: AtomicBool,
 }
@@ -906,7 +906,7 @@ fn base_filename(path: &str) -> &str {
 }
 
 impl MediaInfoProber {
-    pub async fn init_db(&self, db: Arc<Database>) {
+    pub async fn init_db(&self, db: Database) {
         let _ = self.db.set(db.clone());
         let _ = self
             .semaphore

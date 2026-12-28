@@ -147,7 +147,7 @@ pub fn router() -> Router<AppState> {
         .route("/usenet/library/{hash}/files", get(usenet_library_files))
         .route("/usenet/library/{hash}", delete(usenet_library_delete))
         .route("/torrents", get(torrents_overview).post(torrents_clear).delete(torrents_clear))
-        .route("/torrents/live", get(torrents_overview))
+        .route("/torrents/live", get(torrents_live))
         .route("/torrents/activity", get(torrents_activity))
         .route("/torrents/requeue", post(torrents_clear))
         .route("/torrents/{hash}", get(torrents_item_not_found).delete(torrents_clear))
@@ -1447,11 +1447,14 @@ async fn blocklist_patch_settings(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BlocklistEntriesQuery {
+    search: Option<String>,
     q: Option<String>,
+    source: Option<String>,
     source_id: Option<String>,
     verdict: Option<String>,
     kind: Option<String>,
     page: Option<usize>,
+    page_size: Option<usize>,
     limit: Option<usize>,
 }
 
@@ -1462,12 +1465,12 @@ async fn blocklist_entries(
     let data = state
         .db
         .blocklist_list_entries(
-            q.q,
-            q.source_id,
+            q.search.or(q.q),
+            q.source.or(q.source_id),
             q.verdict,
             q.kind,
             q.page.unwrap_or(1),
-            q.limit.unwrap_or(50),
+            q.page_size.or(q.limit).unwrap_or(25),
         )
         .await?;
     Ok(ApiResponse::ok(data))
@@ -1867,52 +1870,95 @@ async fn blocklist_publish_target(
 
 #[derive(Debug, Deserialize)]
 struct MarkBody {
-    key: String,
+    key: Option<String>,
+    releases: Option<Vec<Vec<String>>>,
     kind: Option<String>,
     verdict: Option<String>,
     reason: Option<String>,
+}
+
+fn infer_release_kind(key: &str, explicit: Option<&str>) -> String {
+    if let Some(k) = explicit {
+        return k.to_string();
+    }
+    if key.starts_with("wd1:") || key.starts_with("nh1:") {
+        "usenet".to_string()
+    } else {
+        "torrent".to_string()
+    }
+}
+
+fn collect_mark_keys(body: &MarkBody) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(ref rels) = body.releases {
+        for group in rels {
+            for k in group {
+                if !k.trim().is_empty() && !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+    }
+    if let Some(ref k) = body.key {
+        if !k.trim().is_empty() && !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    keys
 }
 
 async fn blocklist_mark(
     State(state): State<AppState>,
     Json(body): Json<MarkBody>,
 ) -> Result<impl IntoResponse, ServerError> {
-    state
-        .db
-        .blocklist_mark(
-            &body.key,
-            body.kind.as_deref().unwrap_or("torrent"),
-            body.verdict.as_deref().unwrap_or("dead"),
-            body.reason,
-        )
-        .await?;
-    Ok(ApiResponse::ok(json!({ "marked": true })))
+    let keys = collect_mark_keys(&body);
+    if keys.is_empty() {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "release key is required",
+        )));
+    }
+    let verdict = body.verdict.as_deref().unwrap_or("dead");
+    for k in keys {
+        let kd = infer_release_kind(&k, body.kind.as_deref());
+        state
+            .db
+            .blocklist_mark(&k, &kd, verdict, body.reason.clone())
+            .await?;
+    }
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
 }
 
 async fn blocklist_unmark(
     State(state): State<AppState>,
     Json(body): Json<MarkBody>,
 ) -> Result<impl IntoResponse, ServerError> {
-    state.db.blocklist_unmark(&body.key, body.reason).await?;
-    Ok(ApiResponse::ok(json!({ "unmarked": true })))
+    let keys = collect_mark_keys(&body);
+    if keys.is_empty() {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "release key is required",
+        )));
+    }
+    for k in keys {
+        state.db.blocklist_unmark(&k, body.reason.clone()).await?;
+    }
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
 }
 
 #[derive(Debug, Deserialize)]
-struct DeleteKeysBody {
-    keys: Option<Vec<String>>,
+struct BlocklistKeyQuery {
     key: Option<String>,
 }
 
 async fn blocklist_delete_entries(
     State(state): State<AppState>,
-    Json(body): Json<DeleteKeysBody>,
+    Query(q): Query<BlocklistKeyQuery>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let mut keys = body.keys.unwrap_or_default();
-    if let Some(k) = body.key {
-        keys.push(k);
+    if let Some(k) = q.key.filter(|s| !s.trim().is_empty()) {
+        state.db.blocklist_delete_entries(vec![k]).await?;
     }
-    let deleted = state.db.blocklist_delete_entries(keys).await?;
-    Ok(ApiResponse::ok(json!({ "deleted": deleted })))
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
 }
 
 async fn blocklist_overrides(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
@@ -1923,16 +1969,14 @@ async fn blocklist_overrides(State(state): State<AppState>) -> Result<impl IntoR
 
 async fn blocklist_delete_override(
     State(state): State<AppState>,
-    Json(body): Json<DeleteKeysBody>,
+    Query(q): Query<BlocklistKeyQuery>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let mut deleted = 0;
-    if let Some(k) = body.key {
-        deleted += state.db.blocklist_delete_override(&k).await?;
+    if let Some(k) = q.key.filter(|s| !s.trim().is_empty()) {
+        state.db.blocklist_delete_override(&k).await?;
+    } else {
+        state.db.blocklist_clear_all_overrides().await?;
     }
-    for k in body.keys.unwrap_or_default() {
-        deleted += state.db.blocklist_delete_override(&k).await?;
-    }
-    Ok(ApiResponse::ok(json!({ "deleted": deleted })))
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2411,8 +2455,39 @@ async fn media_info_job_cancel(Path(id): Path<String>) -> Result<impl IntoRespon
     Ok(ApiResponse::ok(json!({ "cancelled": true })))
 }
 
-async fn torrents_activity() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "entries": [], "total": 0 }))
+#[derive(Debug, Deserialize)]
+struct ActivityWindowQuery {
+    window: Option<String>,
+}
+
+async fn torrents_live() -> impl IntoResponse {
+    ApiResponse::ok(Value::Null)
+}
+
+async fn torrents_activity(Query(q): Query<ActivityWindowQuery>) -> impl IntoResponse {
+    let window = match q.window.as_deref() {
+        Some("7d") => "7d",
+        Some("30d") => "30d",
+        Some("all") => "all",
+        _ => "24h",
+    };
+    let bucket_ms = match window {
+        "24h" => 3_600_000_i64,
+        "7d" => 6 * 3_600_000_i64,
+        _ => 24 * 3_600_000_i64,
+    };
+    ApiResponse::ok(json!({
+        "window": window,
+        "generatedAt": Utc::now().timestamp_millis(),
+        "bucketMs": bucket_ms,
+        "totals": {
+            "downloaded": 0,
+            "uploaded": 0,
+            "wasted": 0,
+            "cacheReads": 0,
+        },
+        "throughput": [],
+    }))
 }
 
 async fn torrents_clear() -> impl IntoResponse {

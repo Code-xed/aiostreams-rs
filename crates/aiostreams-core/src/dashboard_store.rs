@@ -1932,8 +1932,8 @@ impl Database {
                         "enabled": r.get::<_, i64>(4)? != 0,
                         "trust": r.get::<_, String>(5)?,
                         "refreshSeconds": r.get::<_, i64>(6)?,
-                        "lastChecked": r.get::<_, i64>(7)?,
-                        "lastUpdated": r.get::<_, i64>(8)?,
+                        "lastChecked": { let t: i64 = r.get(7)?; if t > 1_000_000_000_000 { t / 1000 } else { t } },
+                        "lastUpdated": { let t: i64 = r.get(8)?; if t > 1_000_000_000_000 { t / 1000 } else { t } },
                         "status": r.get::<_, Option<String>>(9)?,
                         "count": cnt,
                         "uniqueCount": cnt,
@@ -1956,8 +1956,8 @@ impl Database {
                         "name": r.get::<_, String>(2)?,
                         "enabled": r.get::<_, i64>(3)? != 0,
                         "intervalSeconds": r.get::<_, i64>(4)?,
-                        "lastPushed": r.get::<_, i64>(5)?,
-                        "lastChecked": r.get::<_, i64>(6)?,
+                        "lastPushed": { let t: i64 = r.get(5)?; if t > 1_000_000_000_000 { t / 1000 } else { t } },
+                        "lastChecked": { let t: i64 = r.get(6)?; if t > 1_000_000_000_000 { t / 1000 } else { t } },
                         "status": r.get::<_, Option<String>>(7)?,
                         "error": r.get::<_, Option<String>>(8)?,
                         "hasCredential": true,
@@ -1981,13 +1981,27 @@ impl Database {
         verdict: Option<String>,
         kind: Option<String>,
         page: usize,
-        limit: usize,
+        page_size: usize,
     ) -> Result<Value, ApiError> {
-        let lim = limit.clamp(1, 200);
-        let offset = (page.max(1) - 1) * lim;
+        let lim = page_size.clamp(1, 100);
+        let pg = page.max(1);
+        let offset = (pg - 1) * lim;
         self.run_db(move |c| {
+            let source_meta: HashMap<String, (String, String)> = c
+                .prepare("SELECT id, name, trust FROM blocklist_sources")
+                .map_err(db_err)?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                    ))
+                })
+                .map_err(db_err)?
+                .filter_map(Result::ok)
+                .collect();
+
             let mut stmt = c
-                .prepare("SELECT source_id, release_key, kind, verdict, reason, updated_at FROM blocklist_entries ORDER BY updated_at DESC LIMIT 2000")
+                .prepare("SELECT source_id, release_key, kind, verdict, reason, updated_at FROM blocklist_entries ORDER BY updated_at DESC LIMIT 5000")
                 .map_err(db_err)?;
             let ov_set: HashSet<String> = c
                 .prepare("SELECT release_key FROM blocklist_overrides")
@@ -1997,8 +2011,21 @@ impl Database {
                 .filter_map(Result::ok)
                 .collect();
 
-            let ql = q.as_ref().map(|s| s.to_ascii_lowercase());
-            let mut filtered = Vec::new();
+            let ql = q
+                .as_ref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
+            struct AggRow {
+                key: String,
+                kind: String,
+                verdict: String,
+                last_at: i64,
+                sources: Vec<Value>,
+            }
+            let mut order: Vec<String> = Vec::new();
+            let mut grouped: HashMap<String, AggRow> = HashMap::new();
+
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
@@ -2012,14 +2039,31 @@ impl Database {
                 })
                 .map_err(db_err)?;
             for item in rows {
-                let (sid, rkey, kd, vd, rsn, ts) = item.map_err(db_err)?;
-                if source_id.as_deref().map(|s| !s.is_empty() && s != sid).unwrap_or(false) {
+                let (sid, rkey, kd, vd, rsn, ts_raw) = item.map_err(db_err)?;
+                let ts_sec = if ts_raw > 1_000_000_000_000 {
+                    ts_raw / 1000
+                } else {
+                    ts_raw
+                };
+                if source_id
+                    .as_deref()
+                    .map(|s| !s.is_empty() && s != sid)
+                    .unwrap_or(false)
+                {
                     continue;
                 }
-                if verdict.as_deref().map(|v| !v.is_empty() && v != vd).unwrap_or(false) {
+                if verdict
+                    .as_deref()
+                    .map(|v| !v.is_empty() && v != vd)
+                    .unwrap_or(false)
+                {
                     continue;
                 }
-                if kind.as_deref().map(|k| !k.is_empty() && k != kd).unwrap_or(false) {
+                if kind
+                    .as_deref()
+                    .map(|k| !k.is_empty() && k != kd)
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 if let Some(ref pat) = ql {
@@ -2029,19 +2073,55 @@ impl Database {
                         continue;
                     }
                 }
-                filtered.push(json!({
-                    "key": rkey,
-                    "kind": kd,
+                let (sname, strust) = source_meta
+                    .get(&sid)
+                    .cloned()
+                    .unwrap_or_else(|| (sid.clone(), "corroborate".to_string()));
+                let src_val = json!({
+                    "id": sid,
+                    "name": sname,
+                    "trust": strust,
                     "verdict": vd,
-                    "lastAt": ts,
-                    "overridden": ov_set.contains(&rkey),
-                    "backbones": [sid],
-                    "reason": rsn,
-                }));
+                    "n": 1,
+                    "lastAt": ts_sec,
+                    "backbones": [],
+                });
+                if let Some(existing) = grouped.get_mut(&rkey) {
+                    existing.last_at = existing.last_at.max(ts_sec);
+                    existing.sources.push(src_val);
+                } else {
+                    order.push(rkey.clone());
+                    grouped.insert(
+                        rkey.clone(),
+                        AggRow {
+                            key: rkey,
+                            kind: kd,
+                            verdict: vd,
+                            last_at: ts_sec,
+                            sources: vec![src_val],
+                        },
+                    );
+                }
             }
-            let total = filtered.len();
-            let items: Vec<Value> = filtered.into_iter().skip(offset).take(lim).collect();
-            Ok(json!({ "items": items, "total": total, "page": page.max(1), "limit": lim }))
+            let total = order.len();
+            let entries: Vec<Value> = order
+                .into_iter()
+                .skip(offset)
+                .take(lim)
+                .filter_map(|k| grouped.remove(&k))
+                .map(|agg| {
+                    json!({
+                        "key": agg.key,
+                        "kind": agg.kind,
+                        "verdict": agg.verdict,
+                        "lastAt": agg.last_at,
+                        "overridden": ov_set.contains(&agg.key),
+                        "backbones": [],
+                        "sources": agg.sources,
+                    })
+                })
+                .collect();
+            Ok(json!({ "entries": entries, "total": total, "page": pg, "pageSize": lim }))
         })
         .await
     }
@@ -2125,6 +2205,13 @@ impl Database {
         let k = key.to_string();
         self.run_db(move |c| {
             c.execute("DELETE FROM blocklist_overrides WHERE release_key = ?1", params![k]).map_err(db_err)
+        })
+        .await
+    }
+
+    pub async fn blocklist_clear_all_overrides(&self) -> Result<usize, ApiError> {
+        self.run_db(|c| {
+            c.execute("DELETE FROM blocklist_overrides", []).map_err(db_err)
         })
         .await
     }
