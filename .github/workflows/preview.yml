@@ -18,15 +18,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Start Cloudflare Quick Tunnel and AIOStreams-RS container
+        env:
+          RUNNER_TRACKING_ID: ""
         run: |
           set -euo pipefail
           curl -fsSL -o /usr/local/bin/cloudflared \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x /usr/local/bin/cloudflared
 
-          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 > /tmp/cf.log 2>&1 &
-          CF_PID=$!
-          trap "kill $CF_PID 2>/dev/null || true; docker rm -f aio-preview 2>/dev/null || true" EXIT
+          RUNNER_TRACKING_ID="" nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 > /tmp/cf.log 2>&1 < /dev/null &
+          echo $! > /tmp/cf.pid
 
           TUNNEL_URL=""
           for _ in $(seq 1 30); do
@@ -63,8 +64,13 @@ jobs:
           done
 
           curl -fsS http://127.0.0.1:3000/api/v1/health | grep -q '"success":true'
-          echo "PREVIEW_URL=$TUNNEL_URL"
+          echo "::notice title=Preview URL::$TUNNEL_URL"
+          echo "PREVIEW_URL=$TUNNEL_URL" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Keep preview alive
+        run: |
+          set -euo pipefail
+          trap 'kill "$(cat /tmp/cf.pid 2>/dev/null || echo 0)" 2>/dev/null || true; docker rm -f aio-preview 2>/dev/null || true' EXIT
           MINS="${{ inputs.minutes }}"
           if ! [[ "$MINS" =~ ^[0-9]+$ ]] || [ "$MINS" -gt 12 ]; then MINS=10; fi
           END_AT=$(( $(date +%s) + MINS * 60 ))
