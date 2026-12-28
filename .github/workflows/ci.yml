@@ -115,6 +115,14 @@ jobs:
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/settings | grep -q '"keys"'
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/streams/live | grep -q '"streams"'
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/profiles | grep -q '"profiles"'
+          curl -fsS http://127.0.0.1:3001/seanime/extensions/test.json | grep -q '"id"'
+          curl -fsS http://127.0.0.1:3001/builtins/gdrive/manifest.json | grep -q '"id"'
+          curl -fsS http://127.0.0.1:3001/party/v1 | grep -q '"relay"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/blocklist/export)" = "404"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3001/api/v1/user/variants/evaluate -H 'Content-Type: application/json' -d '{}')" = "400"
+          curl -fsS -b /tmp/cookies.txt -X POST http://127.0.0.1:3001/api/v1/dashboard/arr/repairs/run -H 'Content-Type: application/json' -d '{}' | grep -q '"checked"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/blocklist | grep -q '"sources"'
+          curl -fsS -b /tmp/cookies.txt -o /dev/null http://127.0.0.1:3001/api/v1/dashboard/blocklist/export
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'

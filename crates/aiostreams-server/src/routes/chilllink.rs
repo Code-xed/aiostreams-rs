@@ -7,7 +7,7 @@ use aiostreams_core::constants::AIOSTREAMS_VERSION;
 use aiostreams_core::transformers::{
     transform_chill_link_streams, ChillLinkManifest, ChillLinkStreamsResponse,
 };
-use aiostreams_core::{AioStreams, AioStreamsOptions, GLOBAL_CONFIG};
+use aiostreams_core::{AioStreams, AioStreamsOptions, ApiError, ErrorCode, GLOBAL_CONFIG};
 
 use crate::state::{AppState, ServerError};
 
@@ -15,6 +15,8 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/{uuid}/{encrypted_password}/manifest", get(manifest))
         .route("/{uuid}/{encrypted_password}/streams/{media_type}/{id_json}", get(streams))
+        .route("/u/{alias}/manifest", get(alias_manifest))
+        .route("/u/{alias}/streams/{media_type}/{id_json}", get(alias_streams))
 }
 
 async fn manifest(
@@ -47,4 +49,31 @@ async fn streams(
     engine.initialise().await?;
     let resp = engine.get_streams(id, &media_type).await?;
     Ok(Json(transform_chill_link_streams(&resp.data.streams)))
+}
+
+async fn resolve_alias_pair(
+    state: &AppState,
+    alias: &str,
+) -> Result<(String, String), ServerError> {
+    state
+        .db
+        .resolve_alias(alias)
+        .await?
+        .ok_or_else(|| ServerError(ApiError::new(ErrorCode::UserInvalidDetails)))
+}
+
+async fn alias_manifest(
+    state: State<AppState>,
+    Path(alias): Path<String>,
+) -> Result<Json<ChillLinkManifest>, ServerError> {
+    let (uuid, enc_pw) = resolve_alias_pair(&state, &alias).await?;
+    manifest(state, Path((uuid, enc_pw))).await
+}
+
+async fn alias_streams(
+    state: State<AppState>,
+    Path((alias, media_type, id_json)): Path<(String, String, String)>,
+) -> Result<Json<ChillLinkStreamsResponse>, ServerError> {
+    let (uuid, enc_pw) = resolve_alias_pair(&state, &alias).await?;
+    streams(state, Path((uuid, enc_pw, media_type, id_json))).await
 }

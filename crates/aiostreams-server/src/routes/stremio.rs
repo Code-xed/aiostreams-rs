@@ -23,6 +23,7 @@ pub fn router() -> Router<AppState> {
         .route("/stream/{media_type}/{id_json}", get(public_stream))
         .route("/{uuid}/{encrypted_password}/manifest.json", get(auth_manifest))
         .route("/{uuid}/{encrypted_password}/configure", get(configure_page))
+        .route("/{uuid}/{encrypted_password}/configure/", get(configure_page))
         .route("/{uuid}/{encrypted_password}/stream/{media_type}/{id_json}", get(auth_stream))
         .route("/{uuid}/{encrypted_password}/catalog/{media_type}/{id_or_extras}", get(auth_catalog_simple))
         .route("/{uuid}/{encrypted_password}/catalog/{media_type}/{id}/{extras_json}", get(auth_catalog_extras))
@@ -32,7 +33,14 @@ pub fn router() -> Router<AppState> {
         .route("/{uuid}/{encrypted_password}/addon_catalog/{media_type}/{id_json}", get(auth_addon_catalog))
         .route("/u/{alias}/manifest.json", get(alias_manifest))
         .route("/u/{alias}/configure", get(configure_page))
+        .route("/u/{alias}/configure/", get(configure_page))
         .route("/u/{alias}/stream/{media_type}/{id_json}", get(alias_stream))
+        .route("/u/{alias}/catalog/{media_type}/{id_or_extras}", get(alias_catalog_simple))
+        .route("/u/{alias}/catalog/{media_type}/{id}/{extras_json}", get(alias_catalog_extras))
+        .route("/u/{alias}/meta/{media_type}/{id_json}", get(alias_meta))
+        .route("/u/{alias}/subtitles/{media_type}/{id_or_extras}", get(alias_subtitles_simple))
+        .route("/u/{alias}/subtitles/{media_type}/{id}/{extras_json}", get(alias_subtitles_extras))
+        .route("/u/{alias}/addon_catalog/{media_type}/{id_json}", get(alias_addon_catalog))
 }
 
 pub async fn serve_spa_or_fallback(frontend_dir: Option<&std::path::Path>) -> Response {
@@ -406,6 +414,65 @@ async fn auth_subtitles_extras(
     let extras = extras_json.trim_end_matches(".json");
     let subtitles = engine.get_subtitles(&media_type, &id, Some(extras)).await?;
     Ok(Json(SubtitleResponse { subtitles }))
+}
+
+async fn alias_addon_catalog(
+    state: State<AppState>,
+    Path((alias, media_type, id_json)): Path<(String, String, String)>,
+) -> Result<Json<aiostreams_core::AddonCatalogResponse>, ServerError> {
+    let (uuid, enc_pw) = resolve_alias_pair(&state, &alias).await?;
+    auth_addon_catalog(state, Path((uuid, enc_pw, media_type, id_json))).await
+}
+
+async fn alias_catalog_simple(
+    state: State<AppState>,
+    Path((alias, media_type, id_or_extras)): Path<(String, String, String)>,
+) -> Result<Json<CatalogResponse>, ServerError> {
+    let (uuid, enc_pw) = resolve_alias_pair(&state, &alias).await?;
+    auth_catalog_simple(state, Path((uuid, enc_pw, media_type, id_or_extras))).await
+}
+
+async fn alias_catalog_extras(
+    state: State<AppState>,
+    Path((alias, media_type, id, extras_json)): Path<(String, String, String, String)>,
+) -> Result<Json<CatalogResponse>, ServerError> {
+    let (uuid, enc_pw) = resolve_alias_pair(&state, &alias).await?;
+    auth_catalog_extras(state, Path((uuid, enc_pw, media_type, id, extras_json))).await
+}
+
+async fn alias_meta(
+    state: State<AppState>,
+    Path((alias, media_type, id_json)): Path<(String, String, String)>,
+) -> Result<Json<MetaResponse>, ServerError> {
+    let (uuid, enc_pw) = resolve_alias_pair(&state, &alias).await?;
+    auth_meta(state, Path((uuid, enc_pw, media_type, id_json))).await
+}
+
+async fn alias_subtitles_simple(
+    state: State<AppState>,
+    Path((alias, media_type, id_or_extras)): Path<(String, String, String)>,
+) -> Result<Json<SubtitleResponse>, ServerError> {
+    let (uuid, enc_pw) = resolve_alias_pair(&state, &alias).await?;
+    auth_subtitles_simple(state, Path((uuid, enc_pw, media_type, id_or_extras))).await
+}
+
+async fn alias_subtitles_extras(
+    state: State<AppState>,
+    Path((alias, media_type, id, extras_json)): Path<(String, String, String, String)>,
+) -> Result<Json<SubtitleResponse>, ServerError> {
+    let (uuid, enc_pw) = resolve_alias_pair(&state, &alias).await?;
+    auth_subtitles_extras(state, Path((uuid, enc_pw, media_type, id, extras_json))).await
+}
+
+async fn resolve_alias_pair(
+    state: &AppState,
+    alias: &str,
+) -> Result<(String, String), ServerError> {
+    state
+        .db
+        .resolve_alias(alias)
+        .await?
+        .ok_or_else(|| ServerError(ApiError::new(ErrorCode::UserInvalidDetails)))
 }
 
 async fn auth_addon_catalog(

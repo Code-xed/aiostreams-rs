@@ -23,6 +23,7 @@ pub mod sync;
 pub mod telemetry;
 pub mod templates;
 pub mod transformers;
+pub mod variants;
 pub mod wrapper;
 
 pub use auth::{

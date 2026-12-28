@@ -3,11 +3,11 @@ mod logging;
 mod routes;
 mod state;
 
-use axum::extract::{OriginalUri, State};
+use axum::extract::{OriginalUri, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
-use axum::Router;
+use axum::{Json, Router};
 use chrono::Utc;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
 
 use aiostreams_core::constants::{AIOSTREAMS_VERSION, API_VERSION};
-use aiostreams_core::{Database, GLOBAL_CONFIG};
+use aiostreams_core::{AioStreamResponse, Database, StremioTransformer, GLOBAL_CONFIG};
 
 use crate::routes::stremio::serve_spa_or_fallback;
 use crate::state::AppState;
@@ -170,7 +170,20 @@ async fn main() -> anyhow::Result<()> {
         .nest("/builtins", routes::builtins::router())
         .nest("/blocklist", routes::extras::public_blocklist_router())
         .nest("/webdav", routes::extras::webdav_router())
-        .nest("/party", routes::extras::party_router());
+        .nest("/party", routes::extras::party_router())
+        .nest("/seanime", routes::extras::seanime_router())
+        .route(
+            "/{config}/configure",
+            get(|| async { Redirect::temporary("/stremio/configure") }),
+        )
+        .route(
+            "/{config}/configure/",
+            get(|| async { Redirect::temporary("/stremio/configure") }),
+        )
+        .route(
+            "/{config}/stream/{media_type}/{id_json}",
+            get(legacy_reconfigure_stream),
+        );
 
     if let Some(ref dir) = frontend_dir {
         app = app
@@ -201,6 +214,15 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     Ok(())
+}
+
+async fn legacy_reconfigure_stream(
+    Path((_config, _media_type, _id_json)): Path<(String, String, String)>,
+) -> Json<AioStreamResponse> {
+    Json(StremioTransformer::create_dynamic_error(
+        "stream",
+        "Legacy configuration URL detected. Please open AIOStreams Configure and reinstall your addon.",
+    ))
 }
 
 async fn shutdown_signal() {

@@ -98,12 +98,12 @@ pub fn router() -> Router<AppState> {
         .route("/blocklist/sources/remove", post(blocklist_remove_source))
         .route("/blocklist/sources/clear", post(blocklist_clear_source))
         .route("/blocklist/sources/refresh", post(blocklist_refresh_sources))
-        .route("/blocklist/targets", post(blocklist_noop_ok))
+        .route("/blocklist/targets", post(blocklist_create_target))
         .route(
             "/blocklist/targets/{id}",
-            patch(blocklist_noop_ok).delete(blocklist_noop_ok),
+            patch(blocklist_patch_target).delete(blocklist_delete_target),
         )
-        .route("/blocklist/targets/{id}/publish", post(blocklist_noop_ok))
+        .route("/blocklist/targets/{id}/publish", post(blocklist_publish_target))
         .route("/blocklist/export", get(blocklist_export))
         .route("/blocklist/mark", post(blocklist_mark))
         .route("/blocklist/unmark", post(blocklist_unmark))
@@ -137,15 +137,24 @@ pub fn router() -> Router<AppState> {
             get(usenet_get_providers).put(usenet_put_providers),
         )
         .route("/usenet/providers/test", post(usenet_test_provider))
-        .route("/torrents", get(torrents_overview).delete(torrents_clear))
+        .route("/usenet/providers/{id}/speedtest", post(usenet_speedtest_provider))
+        .route("/usenet/library", post(usenet_library_add).delete(torrents_clear))
+        .route("/usenet/library/{hash}/files", get(usenet_library_files))
+        .route("/usenet/library/{hash}", delete(usenet_library_delete))
+        .route("/torrents", get(torrents_overview).post(torrents_clear).delete(torrents_clear))
         .route("/torrents/live", get(torrents_overview))
         .route("/torrents/activity", get(torrents_activity))
+        .route("/torrents/requeue", post(torrents_clear))
+        .route("/torrents/{hash}", get(torrents_item_not_found).delete(torrents_clear))
+        .route("/torrents/{hash}/keep", post(torrents_item_not_found))
+        .route("/torrents/{hash}/repair", post(torrents_item_not_found))
         .route("/media-info", get(media_info_summary))
         .route("/media-info/live", get(media_info_live))
         .route("/media-info/live/stream", get(media_info_live_sse))
         .route("/media-info/probes", get(media_info_page))
         .route("/media-info/files", get(media_info_page))
         .route("/media-info/share-stored", post(media_info_share))
+        .route("/media-info/jobs/{id}/cancel", post(media_info_job_cancel))
         .route("/shares/fuse/status", get(fuse_status))
         .route("/shares/fuse/mount", post(fuse_status))
         .route("/shares/fuse/unmount", post(fuse_status))
@@ -1537,7 +1546,80 @@ async fn blocklist_refresh_sources(
     Ok(ApiResponse::ok(snap))
 }
 
-async fn blocklist_noop_ok(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+async fn blocklist_create_target(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ServerError> {
+    let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("webhook");
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Webhook Target");
+    let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let interval = body.get("intervalSeconds").and_then(|v| v.as_i64()).unwrap_or(21_600);
+    state
+        .db
+        .blocklist_upsert_target(None, provider, name, enabled, interval, body)
+        .await?;
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
+}
+
+async fn blocklist_patch_target(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ServerError> {
+    let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("webhook");
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Target");
+    let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let interval = body.get("intervalSeconds").and_then(|v| v.as_i64()).unwrap_or(21_600);
+    state
+        .db
+        .blocklist_upsert_target(Some(id), provider, name, enabled, interval, body)
+        .await?;
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
+}
+
+async fn blocklist_delete_target(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    state.db.blocklist_delete_target(&id).await?;
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
+}
+
+async fn blocklist_publish_target(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let Some((provider, cfg)) = state.db.blocklist_get_target_config(&id).await? else {
+        return Err(ServerError(ApiError::new(ErrorCode::NotFound)));
+    };
+    let payload = state.db.blocklist_export_ndjson("local", "native").await?;
+    let target_url = cfg.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let (ok, err) = if target_url.is_empty() {
+        (false, Some("No target URL configured".to_string()))
+    } else {
+        match state
+            .http
+            .post(target_url)
+            .header(header::CONTENT_TYPE, "application/x-ndjson")
+            .body(payload)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => (true, None),
+            Ok(resp) => (false, Some(format!("HTTP {}", resp.status()))),
+            Err(e) => (false, Some(e.to_string())),
+        }
+    };
+    let art = json!([{
+        "format": "native",
+        "scope": "local",
+        "gzip": false,
+        "filename": format!("{provider}.ndjson"),
+        "url": if target_url.is_empty() { Value::Null } else { json!(target_url) },
+        "pushedAt": Utc::now().timestamp_millis(),
+    }]);
+    state.db.blocklist_mark_target_pushed(&id, ok, err, art).await;
     Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
 }
 
@@ -1611,12 +1693,25 @@ async fn blocklist_delete_override(
     Ok(ApiResponse::ok(json!({ "deleted": deleted })))
 }
 
-async fn blocklist_export(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
-    let data = state
-        .db
-        .blocklist_list_entries(None, None, None, None, 1, 500)
-        .await?;
-    Ok(ApiResponse::ok(data))
+#[derive(Debug, Deserialize)]
+struct BlocklistExportQuery {
+    format: Option<String>,
+    scope: Option<String>,
+}
+
+async fn blocklist_export(
+    State(state): State<AppState>,
+    Query(q): Query<BlocklistExportQuery>,
+) -> Result<Response, ServerError> {
+    let format = q.format.as_deref().unwrap_or("native");
+    let scope = q.scope.as_deref().unwrap_or("local");
+    let ndjson = state.db.blocklist_export_ndjson(scope, format).await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        ndjson,
+    )
+        .into_response())
 }
 
 // ============================================================================
@@ -1761,8 +1856,85 @@ async fn arr_put_queue_rules(
     Ok(ApiResponse::ok(json!({ "rules": rules })))
 }
 
-async fn arr_run_repairs() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "checked": 0, "repaired": 0 }))
+async fn arr_run_repairs(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let instances = state
+        .db
+        .get_kv_json("arr", "instances")
+        .await?
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let rules = state
+        .db
+        .get_kv_json("arr", "queue_rules")
+        .await?
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+
+    let active_rules: Vec<(String, String)> = rules
+        .into_iter()
+        .filter(|r| r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false))
+        .filter_map(|r| {
+            let phrase = r.get("phrase")?.as_str()?.trim().to_ascii_lowercase();
+            let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("remove").to_string();
+            if phrase.is_empty() { None } else { Some((phrase, action)) }
+        })
+        .collect();
+
+    let mut checked = 0usize;
+    let mut repaired = 0usize;
+    for inst in instances {
+        if !inst.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+            continue;
+        }
+        let Some(base) = inst.get("url").and_then(|v| v.as_str()).map(|s| s.trim_end_matches('/')) else {
+            continue;
+        };
+        let api_key = inst.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
+        let Ok(resp) = state
+            .http
+            .get(format!("{base}/api/v3/queue?pageSize=200"))
+            .header("X-Api-Key", api_key)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(qjson) = resp.json::<Value>().await else {
+            continue;
+        };
+        let Some(records) = qjson.get("records").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in records {
+            checked += 1;
+            let hay = format!(
+                "{} {}",
+                item.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                item.get("errorMessage").and_then(|v| v.as_str()).unwrap_or("")
+            )
+            .to_ascii_lowercase();
+            if let Some((_, action)) = active_rules.iter().find(|(p, _)| hay.contains(p.as_str())) {
+                if let Some(qid) = item.get("id").and_then(|v| v.as_u64()) {
+                    let blocklist = action == "blocklist" || action == "blocklist_search";
+                    let del_url = format!("{base}/api/v3/queue/{qid}?removeFromClient=true&blocklist={blocklist}");
+                    if let Ok(r) = state
+                        .http
+                        .delete(del_url)
+                        .header("X-Api-Key", api_key)
+                        .timeout(Duration::from_secs(8))
+                        .send()
+                        .await
+                    {
+                        if r.status().is_success() {
+                            repaired += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ApiResponse::ok(json!({ "checked": checked, "repaired": repaired })))
 }
 
 // ============================================================================
@@ -1930,12 +2102,42 @@ async fn usenet_test_provider(Json(body): Json<Value>) -> impl IntoResponse {
     }
 }
 
+async fn usenet_speedtest_provider(Json(body): Json<Value>) -> impl IntoResponse {
+    usenet_test_provider(Json(body)).await
+}
+
+async fn usenet_library_add() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "added": false, "message": "Native Usenet downloader is disabled" }))
+}
+
+async fn usenet_library_files() -> Result<Response, ServerError> {
+    Err(ServerError(ApiError::with_message(
+        ErrorCode::NotFound,
+        "Usenet release not found",
+    )))
+}
+
+async fn usenet_library_delete() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "deleted": false }))
+}
+
 async fn torrents_overview() -> impl IntoResponse {
     ApiResponse::ok(json!({
         "running": false,
         "status": { "streams": 0, "downRate": 0, "upRate": 0 },
         "torrents": [],
     }))
+}
+
+async fn torrents_item_not_found() -> Result<Response, ServerError> {
+    Err(ServerError(ApiError::with_message(
+        ErrorCode::NotFound,
+        "Torrent not found",
+    )))
+}
+
+async fn media_info_job_cancel() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "cancelled": false }))
 }
 
 async fn torrents_activity() -> impl IntoResponse {

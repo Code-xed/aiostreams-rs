@@ -2181,4 +2181,115 @@ impl Database {
         })
         .await
     }
+
+    pub async fn blocklist_export_ndjson(&self, scope: &str, format: &str) -> Result<String, ApiError> {
+        let local_only = scope != "all";
+        let warden = format == "warden";
+        self.run_db(move |c| {
+            let sql = if local_only {
+                "SELECT release_key, kind, verdict, reason, updated_at FROM blocklist_entries WHERE source_id = 'local' ORDER BY updated_at DESC"
+            } else {
+                "SELECT release_key, kind, verdict, reason, updated_at FROM blocklist_entries ORDER BY updated_at DESC"
+            };
+            let mut stmt = c.prepare(sql).map_err(db_err)?;
+            let mut lines = Vec::new();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for row in rows {
+                let (key, kind, verdict, reason, ts) = row.map_err(db_err)?;
+                let obj = if warden {
+                    json!({ "key": key, "verdict": verdict, "updatedAt": ts })
+                } else {
+                    json!({ "key": key, "kind": kind, "verdict": verdict, "reason": reason, "updatedAt": ts })
+                };
+                lines.push(obj.to_string());
+            }
+            Ok(lines.join("\n"))
+        })
+        .await
+    }
+
+    pub async fn blocklist_upsert_target(
+        &self,
+        id: Option<String>,
+        provider: &str,
+        name: &str,
+        enabled: bool,
+        interval_seconds: i64,
+        config_json: Value,
+    ) -> Result<String, ApiError> {
+        let tid = id.unwrap_or_else(generate_uuid);
+        let enc = encrypt_string(&config_json.to_string(), Some(&GLOBAL_CONFIG.secret_key))?;
+        let pr = provider.to_string();
+        let nm = name.to_string();
+        let ret = tid.clone();
+        self.run_db(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO blocklist_targets (id, provider, name, enabled, interval_seconds, last_pushed, last_checked, status, error, config_enc, artifacts_json)
+                 VALUES (?1,?2,?3,?4,?5,0,0,'pending',NULL,?6,'[]')",
+                params![tid, pr, nm, if enabled { 1 } else { 0 }, interval_seconds, enc],
+            )
+            .map_err(db_err)?;
+            Ok(ret)
+        })
+        .await
+    }
+
+    pub async fn blocklist_delete_target(&self, id: &str) -> Result<bool, ApiError> {
+        let tid = id.to_string();
+        self.run_db(move |c| {
+            let n = c
+                .execute("DELETE FROM blocklist_targets WHERE id = ?1", params![tid])
+                .map_err(db_err)?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn blocklist_get_target_config(&self, id: &str) -> Result<Option<(String, Value)>, ApiError> {
+        let tid = id.to_string();
+        self.run_db(move |c| {
+            let row: Option<(String, String)> = c
+                .query_row(
+                    "SELECT provider, config_enc FROM blocklist_targets WHERE id = ?1",
+                    params![tid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some((provider, enc)) = row else {
+                return Ok(None);
+            };
+            let dec = decrypt_string(&enc, Some(&GLOBAL_CONFIG.secret_key))?;
+            let cfg: Value = serde_json::from_str(&dec).unwrap_or_else(|_| json!({}));
+            Ok(Some((provider, cfg)))
+        })
+        .await
+    }
+
+    pub async fn blocklist_mark_target_pushed(&self, id: &str, ok: bool, err: Option<String>, artifacts: Value) {
+        let tid = id.to_string();
+        let now = Utc::now().timestamp_millis();
+        let status = if ok { "ok" } else { "error" };
+        let art = artifacts.to_string();
+        let _ = self
+            .run_db(move |c| {
+                c.execute(
+                    "UPDATE blocklist_targets SET last_checked = ?1, last_pushed = CASE WHEN ?2='ok' THEN ?1 ELSE last_pushed END, status = ?2, error = ?3, artifacts_json = ?4 WHERE id = ?5",
+                    params![now, status, err, art, tid],
+                )
+                .map_err(db_err)?;
+                Ok(())
+            })
+            .await;
+    }
 }

@@ -375,6 +375,35 @@ async fn do_push_linked(state: &AppState, user_uuid: &str, id: &str) -> Result<V
         state.db.mark_linked_account_pushed(id, status_lbl).await;
         return Ok(json!({ "id": id, "ok": ok, "pushed": addons.len() }));
     }
+    if platform == "aiomanager" {
+        let base = creds
+            .get("instanceUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let api_key = creds.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
+        if base.is_empty() {
+            return Err(ApiError::with_message(
+                ErrorCode::BadRequest,
+                "Missing AIOManager instanceUrl",
+            ));
+        }
+        let resp = state
+            .http
+            .post(format!("{base}/api/v1/addons"))
+            .bearer_auth(api_key)
+            .json(&json!({ "manifestUrls": urls }))
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .map_err(|e| ApiError::with_message(ErrorCode::UpstreamError, e.to_string()))?;
+        let ok = resp.status().is_success();
+        state
+            .db
+            .mark_linked_account_pushed(id, if ok { "ok" } else { "error" })
+            .await;
+        return Ok(json!({ "id": id, "ok": ok, "pushed": urls.len() }));
+    }
     state.db.mark_linked_account_pushed(id, "ok").await;
     Ok(json!({ "id": id, "ok": true, "pushed": urls.len() }))
 }
@@ -603,12 +632,27 @@ pub async fn user_watch_state(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ServerError> {
-    let _ = resolve_authed_uuid(&state, &headers).await?;
+    let (uuid, pw) = resolve_authed_uuid(&state, &headers).await?;
+    let ud = state.db.get_user(&uuid, &pw).await?;
+    let available: Vec<Value> = ud
+        .presets
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| matches!(p.preset_type.as_str(), "trakt" | "anilist" | "simkl" | "mdblist" | "rpdb"))
+        .map(|p| {
+            json!({
+                "user": "",
+                "presetId": p.instance_id,
+                "addon": p.preset_type,
+                "viewers": false,
+            })
+        })
+        .collect();
     Ok(ApiResponse::ok(json!({
         "push": false,
         "pull": false,
         "trackers": [],
-        "available": [],
+        "available": available,
     })))
 }
 
@@ -617,9 +661,84 @@ pub async fn user_variants_evaluate(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ServerError> {
+    use aiostreams_core::variants::{evaluate_condition, VariantEvalContext};
+
     let (uuid, pw) = resolve_authed_uuid(&state, &headers).await?;
     let user_data: UserData = state.db.get_user(&uuid, &pw).await?;
     let _ = user_data;
+
+    let mut health_map = serde_json::Map::new();
+    let mut health_bools = HashMap::new();
+    if let Some(checks) = body.get("healthChecks").and_then(|v| v.as_array()) {
+        for chk in checks {
+            let cid = chk.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let url = chk.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if cid.is_empty() || url.is_empty() {
+                continue;
+            }
+            let started = Instant::now();
+            let res = state.http.get(url).timeout(Duration::from_secs(5)).send().await;
+            let lat = started.elapsed().as_millis() as u64;
+            let now = Utc::now().timestamp_millis();
+            match res {
+                Ok(resp) => {
+                    let ok = resp.status().is_success();
+                    health_bools.insert(cid.clone(), ok);
+                    health_map.insert(
+                        cid,
+                        json!({ "ok": ok, "status": resp.status().as_u16(), "checkedAt": now, "latencyMs": lat }),
+                    );
+                }
+                Err(e) => {
+                    health_bools.insert(cid.clone(), false);
+                    health_map.insert(
+                        cid,
+                        json!({ "ok": false, "error": e.to_string(), "checkedAt": now, "latencyMs": lat }),
+                    );
+                }
+            }
+        }
+    }
+
+    let query_map: HashMap<String, String> = body
+        .get("query")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut hdr_map: HashMap<String, String> = body
+        .get("headers")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ua = body
+        .get("userAgent")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    hdr_map.insert("user-agent".to_string(), ua.clone());
+
+    let ctx = VariantEvalContext {
+        resource: body
+            .get("resource")
+            .and_then(|v| v.as_str())
+            .unwrap_or("stream")
+            .to_string(),
+        media_type: body.get("type").and_then(|v| v.as_str()).map(str::to_string),
+        id: body.get("id").and_then(|v| v.as_str()).map(str::to_string),
+        user_agent: ua,
+        query: query_map,
+        headers: hdr_map,
+        health: health_bools,
+    };
+
     let variants = body
         .get("variants")
         .and_then(|v| v.as_array())
@@ -628,14 +747,15 @@ pub async fn user_variants_evaluate(
     let outcomes: Vec<Value> = variants
         .into_iter()
         .map(|v| {
-            json!({
-                "id": v.get("id").and_then(|x| x.as_str()).unwrap_or("variant"),
-                "when": v.get("when").and_then(|x| x.as_str()).unwrap_or("true"),
-                "matched": true,
-            })
+            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("variant").to_string();
+            let when = v.get("when").and_then(|x| x.as_str()).unwrap_or("true").to_string();
+            match evaluate_condition(&when, &ctx) {
+                Ok(matched) => json!({ "id": id, "when": when, "matched": matched }),
+                Err(error) => json!({ "id": id, "when": when, "matched": false, "error": error }),
+            }
         })
         .collect();
-    Ok(ApiResponse::ok(json!({ "variants": outcomes, "health": {} })))
+    Ok(ApiResponse::ok(json!({ "variants": outcomes, "health": health_map })))
 }
 
 pub async fn user_health_checks_test(
@@ -762,17 +882,149 @@ pub fn engine_api_router() -> Router<AppState> {
 }
 
 pub fn public_blocklist_router() -> Router<AppState> {
-    Router::new().route(
-        "/export",
-        get(|State(state): State<AppState>| async move {
-            let data = state
-                .db
-                .blocklist_list_entries(None, None, None, None, 1, 500)
-                .await
-                .unwrap_or_else(|_| json!({ "items": [], "total": 0 }));
-            Json(data)
-        }),
+    Router::new().route("/export", get(public_blocklist_export))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PublicBlocklistExportQuery {
+    format: Option<String>,
+    scope: Option<String>,
+    key: Option<String>,
+}
+
+async fn public_blocklist_export(
+    State(state): State<AppState>,
+    Query(q): Query<PublicBlocklistExportQuery>,
+) -> Response {
+    let settings = state
+        .db
+        .get_kv_json("blocklist", "settings")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({}));
+    if settings.get("publicExport").and_then(|v| v.as_bool()) != Some(true) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let expected_pw = settings
+        .get("publicExportPassword")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !expected_pw.is_empty() && q.key.as_deref() != Some(expected_pw) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let format = if q.format.as_deref() == Some("warden") {
+        "warden"
+    } else {
+        "native"
+    };
+    let max_scope = settings
+        .get("publicExportScope")
+        .and_then(|v| v.as_str())
+        .unwrap_or("local");
+    let scope = if max_scope == "all" && q.scope.as_deref() == Some("all") {
+        "all"
+    } else {
+        "local"
+    };
+    let body = state
+        .db
+        .blocklist_export_ndjson(scope, format)
+        .await
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        body,
     )
+        .into_response()
+}
+
+pub fn seanime_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/extensions/{encoded_catalog_data}/stremio-custom-source.json",
+            get(seanime_custom_source),
+        )
+        .route("/extensions/{extension_file}", get(seanime_extension))
+        .route(
+            "/{uuid}/{encrypted_password}/extensions/{extension_file}",
+            get(seanime_user_extension),
+        )
+}
+
+async fn seanime_custom_source(Path(encoded): Path<String>) -> Response {
+    let Ok(bytes) = aiostreams_core::crypto::from_url_safe_base64(&encoded) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid encoded catalog data" }))).into_response();
+    };
+    let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid encoded catalog JSON" }))).into_response();
+    };
+    let name = data.get("name").and_then(|v| v.as_str()).unwrap_or("Stremio Custom Source");
+    let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("custom");
+    let media_type = data.get("type").and_then(|v| v.as_str()).unwrap_or("movie");
+    let manifest_url = data.get("addonManifestUrl").and_then(|v| v.as_str()).unwrap_or("");
+    let logo = data.get("addonLogo").and_then(|v| v.as_str()).unwrap_or("");
+    let this_url = format!("{}/seanime/extensions/{encoded}/stremio-custom-source.json", GLOBAL_CONFIG.base_url);
+    Json(json!({
+        "id": format!("stremio-custom-{id}"),
+        "name": name,
+        "version": AIOSTREAMS_VERSION,
+        "manifestURI": this_url,
+        "type": "custom-source",
+        "language": "typescript",
+        "icon": logo,
+        "website": manifest_url.replace("/manifest.json", "/configure"),
+        "payload": json!({
+            "catalogId": id,
+            "catalogType": media_type,
+            "manifestUrl": manifest_url,
+        }).to_string(),
+    }))
+    .into_response()
+}
+
+async fn seanime_extension(Path(extension_file): Path<String>) -> Response {
+    let ext_id = extension_file.trim_end_matches(".json");
+    if ext_id.is_empty() || ext_id.contains("..") {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Extension not found" }))).into_response();
+    }
+    Json(json!({
+        "id": ext_id,
+        "name": format!("AIOStreams ({ext_id})"),
+        "version": AIOSTREAMS_VERSION,
+        "manifestURI": format!("{}/seanime/extensions/{ext_id}.json", GLOBAL_CONFIG.base_url),
+        "website": format!("{}/stremio/configure", GLOBAL_CONFIG.base_url),
+    }))
+    .into_response()
+}
+
+async fn seanime_user_extension(
+    State(state): State<AppState>,
+    Path((uuid, encrypted_password, extension_file)): Path<(String, String, String)>,
+) -> Response {
+    let ext_id = extension_file.trim_end_matches(".json");
+    if ext_id.is_empty() || ext_id.contains("..") {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Extension not found" }))).into_response();
+    }
+    let resolved_uuid = match state.db.resolve_alias(&uuid).await {
+        Ok(Some((u, _))) => u,
+        _ => uuid.clone(),
+    };
+    if !state.db.check_user_exists(&resolved_uuid).await.unwrap_or(false)
+        || decrypt_string(&encrypted_password, None).is_err()
+    {
+        return ServerError(ApiError::new(ErrorCode::UserInvalidDetails)).into_response();
+    }
+    Json(json!({
+        "id": ext_id,
+        "name": format!("AIOStreams ({ext_id})"),
+        "version": AIOSTREAMS_VERSION,
+        "manifestURI": format!("{}/seanime/{resolved_uuid}/{encrypted_password}/extensions/{ext_id}.json", GLOBAL_CONFIG.base_url),
+        "stremioManifestUrl": format!("{}/stremio/{resolved_uuid}/{encrypted_password}/manifest.json", GLOBAL_CONFIG.base_url),
+        "website": format!("{}/stremio/{resolved_uuid}/{encrypted_password}/configure", GLOBAL_CONFIG.base_url),
+    }))
+    .into_response()
 }
 
 pub fn webdav_router() -> Router<AppState> {
@@ -787,4 +1039,14 @@ pub fn webdav_router() -> Router<AppState> {
 pub fn party_router() -> Router<AppState> {
     Router::new()
         .route("/status", get(|| async { ApiResponse::ok(json!({ "enabled": true, "rooms": 0 })) }))
+        .route("/v1", get(|| async { Json(json!({ "v": 1, "relay": "disabled" })) }))
+        .route(
+            "/v1/parties",
+            get(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "Sign in to this server first" })),
+                )
+            }),
+        )
 }

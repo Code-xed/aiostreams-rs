@@ -1370,3 +1370,73 @@ pub async fn search_m3u(
     }
     out
 }
+
+pub async fn gdrive_access_token(
+    http: &reqwest::Client,
+    cfg_val: &serde_json::Value,
+) -> Option<String> {
+    if let Some(rt) = cfg_val.get("refreshToken").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let (Some(cid), Some(csec)) = (
+            GLOBAL_CONFIG.google_client_id.as_deref(),
+            GLOBAL_CONFIG.google_client_secret.as_deref(),
+        ) {
+            if let Ok(resp) = http
+                .post("https://oauth2.googleapis.com/token")
+                .form(&[
+                    ("refresh_token", rt),
+                    ("client_id", cid),
+                    ("client_secret", csec),
+                    ("grant_type", "refresh_token"),
+                ])
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+            {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(tok) = val.get("access_token").and_then(|v| v.as_str()) {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    cfg_val
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+pub async fn gdrive_list_files(
+    http: &reqwest::Client,
+    cfg_val: &serde_json::Value,
+    search: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let Some(token) = gdrive_access_token(http, cfg_val).await else {
+        return Vec::new();
+    };
+    let mut query = "trashed = false and mimeType contains 'video/'".to_string();
+    if let Some(s) = search.filter(|x| !x.is_empty()) {
+        let escaped = s.replace('\'', "\\'");
+        query.push_str(&format!(" and name contains '{escaped}'"));
+    }
+    let url = format!(
+        "https://www.googleapis.com/drive/v3/files?q={}&fields=files(id,name,size,mimeType)&pageSize=50",
+        encode(&query)
+    );
+    let Ok(resp) = http
+        .get(&url)
+        .bearer_auth(&token)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    val.get("files")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
