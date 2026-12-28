@@ -1,6 +1,19 @@
 # AIOStreams-RS
 
-An independent Rust reimplementation of [AIOStreams](https://github.com/Viren070/AIOStreams) targeting stable release **v2.39.3**.
+An independent Rust reimplementation of [AIOStreams](https://github.com/Viren070/AIOStreams) targeting stable release **v2.39.3**, bundled with the official React configuration frontend via a minimal GHCR container image (`ghcr.io/code-xed/aiostreams-rs:latest`).
+
+## VPS Quick Deploy (Prebuilt GHCR Image — No Build Needed)
+
+[compose.yaml](compose.yaml) pulls directly from `ghcr.io/code-xed/aiostreams-rs:latest` (`linux/amd64`, public package):
+
+```bash
+git clone https://github.com/Code-xed/aiostreams-rs.git && cd aiostreams-rs
+cp .env.sample .env
+# Edit .env and set BASE_URL=https://your-domain.com and SECRET_KEY=$(openssl rand -hex 32)
+docker compose pull && docker compose up -d
+```
+
+Then open `http://localhost:3000/stremio/configure` (or your `BASE_URL`).
 
 ## Architecture
 
