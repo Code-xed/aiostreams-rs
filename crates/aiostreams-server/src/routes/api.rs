@@ -359,11 +359,14 @@ async fn update_user(
     };
     inject_access_key(session.as_ref(), &mut req.config);
     assert_config_access_key(&req.config)?;
-    let mut updated = state.db.update_user(&uuid, &password, req.config).await?;
-    updated.access_key = None;
+    let creds = state.db.update_user(&uuid, &password, req.config.clone()).await?;
+    req.config.access_key = None;
+    req.config.uuid = Some(uuid.clone());
+    req.config.encrypted_password = Some(creds.encrypted_password.clone());
     Ok(ApiResponse::ok(json!({
         "uuid": uuid,
-        "userData": updated,
+        "encryptedPassword": creds.encrypted_password,
+        "userData": req.config,
     })))
 }
 
