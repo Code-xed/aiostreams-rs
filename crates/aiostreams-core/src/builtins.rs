@@ -1223,18 +1223,15 @@ pub async fn search_torbox_builtin(
     parsed_id: Option<&ParsedId>,
     queries: &[String],
 ) -> Vec<ScrapedItem> {
-    let api_key = cfg
-        .api_key
-        .as_deref()
-        .or_else(|| {
-            cfg.services
-                .iter()
-                .find(|s| s.id == "torbox")
-                .and_then(|s| s.credentials.get("apiKey").and_then(|v| v.as_str()))
-        });
+    let api_key = cfg.api_key.as_deref().or_else(|| {
+        cfg.services
+            .iter()
+            .find(|s| s.id == "torbox")
+            .and_then(|s| s.credentials.get("apiKey").map(|v| v.as_str()))
+    });
     let id_part = parsed_id
-        .and_then(|p| p.imdb_id.as_deref())
-        .map(|i| format!("imdb:{i}"))
+        .filter(|p| matches!(p.id_type, IdType::ImdbId))
+        .map(|p| format!("imdb:{}", p.value))
         .unwrap_or_else(|| queries.first().cloned().unwrap_or_default());
     if id_part.is_empty() {
         return Vec::new();

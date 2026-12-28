@@ -1196,11 +1196,13 @@ impl Database {
             let targets: Vec<String> = if all_matching {
                 let mut stmt = c.prepare("SELECT uuid FROM users").map_err(db_err)?;
                 let ql = q.map(|s| s.to_ascii_lowercase());
-                stmt.query_map([], |r| r.get::<_, String>(0))
+                let matched: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
                     .map_err(db_err)?
                     .filter_map(Result::ok)
                     .filter(|u| ql.as_ref().map(|pat| u.to_ascii_lowercase().contains(pat)).unwrap_or(true))
-                    .collect()
+                    .collect();
+                matched
             } else {
                 uuids
             };
