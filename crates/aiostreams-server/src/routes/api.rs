@@ -820,7 +820,7 @@ async fn builtin_proxy(
         } else {
             Some(filename)
         },
-        Some(target_key),
+        Some(target_key.clone()),
         content_len,
         0,
     );
