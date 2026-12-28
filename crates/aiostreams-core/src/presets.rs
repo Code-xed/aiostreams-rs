@@ -414,7 +414,7 @@ impl PresetManager {
                 let encoded = encode_builtin_config(&cfg)?;
                 format!(
                     "{}/builtins/{slug}/{}/manifest.json",
-                    GLOBAL_CONFIG.base_url,
+                    GLOBAL_CONFIG.internal_url,
                     urlencoding::encode(&encoded)
                 )
             } else if let Some(url) = preset

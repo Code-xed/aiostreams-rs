@@ -218,7 +218,8 @@ impl AioStreams {
             }
         }
         GLOBAL_CONFIG.disable_self_scraping
-            && addon.manifest_url.starts_with(&GLOBAL_CONFIG.base_url)
+            && (addon.manifest_url.starts_with(&GLOBAL_CONFIG.base_url)
+                || addon.manifest_url.starts_with(&GLOBAL_CONFIG.internal_url))
             && !addon.manifest_url.contains("/builtins/")
     }
 

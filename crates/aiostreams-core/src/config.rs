@@ -3,6 +3,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
+use std::path::Path;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -13,14 +14,18 @@ pub struct ConfigStartupError(pub String);
 pub struct AppConfig {
     pub port: u16,
     pub base_url: String,
+    pub internal_url: String,
     pub secret_key: [u8; 32],
+    pub secret_key_auto_generated: bool,
     pub internal_secret: String,
     pub database_uri: String,
+    pub frontend_dir: Option<String>,
     pub addon_name: String,
     pub addon_id: String,
     pub addon_description: String,
     pub alternate_design: bool,
     pub log_level: String,
+    pub log_format: String,
     pub max_addons: usize,
     pub max_stream_expressions: usize,
     pub max_stream_expression_length: usize,
@@ -28,6 +33,7 @@ pub struct AppConfig {
     pub default_timeout_ms: u64,
     pub disable_self_scraping: bool,
     pub enable_search_api: bool,
+    pub enable_nab_api: bool,
     pub provide_stream_data: Option<bool>,
     pub auth_users: HashMap<String, String>,
     pub stremthru_url: Option<String>,
@@ -48,62 +54,72 @@ impl AppConfig {
     pub fn from_env() -> Result<Self, ConfigStartupError> {
         let _ = dotenvy::dotenv();
 
-        let port: u16 = env::var("PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3000);
+        let port: u16 = match env_opt("PORT") {
+            Some(raw) => raw.parse::<u16>().map_err(|_| {
+                ConfigStartupError(format!("PORT must be a valid TCP port (1-65535), got '{raw}'"))
+            })?,
+            None => 3000,
+        };
+        if port == 0 {
+            return Err(ConfigStartupError("PORT cannot be 0".to_string()));
+        }
 
-        let base_url = env::var("BASE_URL")
-            .unwrap_or_else(|_| format!("http://localhost:{port}"))
-            .trim_end_matches('/')
-            .to_string();
-
-        let secret_key = match env::var("SECRET_KEY") {
-            Ok(hex_str) if !hex_str.trim().is_empty() => {
-                let bytes = hex::decode(hex_str.trim()).map_err(|e| {
-                    ConfigStartupError(format!("Invalid SECRET_KEY hex string: {e}"))
-                })?;
-                if bytes.len() != 32 {
+        let base_url = match env_opt("BASE_URL") {
+            Some(raw) => {
+                let normalized = raw.trim_end_matches('/').to_string();
+                if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
                     return Err(ConfigStartupError(format!(
-                        "SECRET_KEY must be 64 hex characters (32 bytes), got {} bytes",
-                        bytes.len()
+                        "BASE_URL must start with http:// or https://, got '{raw}'"
                     )));
                 }
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&bytes);
-                arr
+                normalized
             }
-            _ => {
-                // Deterministic fallback derived from a random runtime key or test default.
-                let mut arr = [0u8; 32];
-                if cfg!(test) {
-                    arr.copy_from_slice(&[0x42u8; 32]);
-                } else {
-                    rand::rngs::OsRng.fill_bytes(&mut arr);
-                }
-                arr
-            }
+            None => format!("http://localhost:{port}"),
         };
+
+        let internal_url = match env_opt("INTERNAL_URL") {
+            Some(raw) => {
+                let normalized = raw.trim_end_matches('/').to_string();
+                if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
+                    return Err(ConfigStartupError(format!(
+                        "INTERNAL_URL must start with http:// or https://, got '{raw}'"
+                    )));
+                }
+                normalized
+            }
+            None => format!("http://127.0.0.1:{port}"),
+        };
+
+        let database_uri = env_opt("DATABASE_URI")
+            .unwrap_or_else(|| "sqlite://./data/aiostreams.db".to_string());
+        if database_uri.starts_with("postgres://") || database_uri.starts_with("postgresql://") {
+            return Err(ConfigStartupError(
+                "DATABASE_URI uses PostgreSQL, which is not supported in this SQLite build; set DATABASE_URI=sqlite:///app/data/aiostreams.db".to_string(),
+            ));
+        }
+
+        let sqlite_target = resolve_sqlite_path(&database_uri);
+        let (secret_key, secret_key_auto_generated) = resolve_secret_key(&sqlite_target)?;
 
         let mut internal_bytes = [0u8; 24];
         rand::rngs::OsRng.fill_bytes(&mut internal_bytes);
-        let internal_secret = env::var("INTERNAL_SECRET")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| hex::encode(internal_bytes));
+        let internal_secret =
+            env_opt("INTERNAL_SECRET").unwrap_or_else(|| hex::encode(internal_bytes));
 
-        let database_uri = env::var("DATABASE_URI")
-            .unwrap_or_else(|_| "sqlite://./data/aiostreams.db".to_string());
-
-        let addon_name = env::var("ADDON_NAME").unwrap_or_else(|_| "AIOStreams-RS".to_string());
-        let addon_id = env::var("ADDON_ID").unwrap_or_else(|_| "com.aiostreams.rs".to_string());
-        let addon_description = env::var("ADDON_DESCRIPTION").unwrap_or_else(|_| {
+        let frontend_dir = env_opt("FRONTEND_DIR");
+        let addon_name = env_opt("ADDON_NAME").unwrap_or_else(|| "AIOStreams-RS".to_string());
+        let addon_id = env_opt("ADDON_ID").unwrap_or_else(|| "com.aiostreams.rs".to_string());
+        let addon_description = env_opt("ADDON_DESCRIPTION").unwrap_or_else(|| {
             "One addon for all your sources — Rust reimplementation of AIOStreams v2.39.3"
                 .to_string()
         });
 
         let alternate_design = env_bool("ALTERNATE_DESIGN", false);
-        let log_level = env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
+        let log_level = env_opt("LOG_LEVEL").unwrap_or_else(|| "info".to_string());
+        let log_format = env_opt("LOG_FORMAT")
+            .map(|s| s.to_lowercase())
+            .unwrap_or_else(|| "text".to_string());
+
         let max_addons = env_usize("MAX_ADDONS", 30);
         let max_stream_expressions = env_usize("MAX_STREAM_EXPRESSIONS", 25);
         let max_stream_expression_length = env_usize("MAX_STREAM_EXPRESSION_LENGTH", 2000);
@@ -111,34 +127,39 @@ impl AppConfig {
         let default_timeout_ms = env_u64("DEFAULT_TIMEOUT", 15_000);
         let disable_self_scraping = env_bool("DISABLE_SELF_SCRAPING", true);
         let enable_search_api = env_bool("ENABLE_SEARCH_API", true);
+        let enable_nab_api = env_bool("ENABLE_NAB_API", true);
 
-        let provide_stream_data = env::var("PROVIDE_STREAM_DATA").ok().and_then(|v| {
-            match v.trim().to_lowercase().as_str() {
-                "true" | "1" => Some(true),
-                "false" | "0" => Some(false),
+        let provide_stream_data = env_opt("PROVIDE_STREAM_DATA").and_then(|v| {
+            match v.to_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
                 _ => None,
             }
         });
 
-        let auth_users = parse_auth_users(&env::var("AIOSTREAMS_AUTH").unwrap_or_default());
+        let auth_users = parse_auth_users(&env_opt("AIOSTREAMS_AUTH").unwrap_or_default());
 
-        let stremthru_url = env::var("STREMTHRU_URL").ok().filter(|s| !s.is_empty());
-        let mediaflow_url = env::var("MEDIAFLOW_URL").ok().filter(|s| !s.is_empty());
-        let tmdb_api_key = env::var("TMDB_API_KEY").ok().filter(|s| !s.is_empty());
-        let tmdb_access_token = env::var("TMDB_ACCESS_TOKEN").ok().filter(|s| !s.is_empty());
-        let tvdb_api_key = env::var("TVDB_API_KEY").ok().filter(|s| !s.is_empty());
+        let stremthru_url = env_opt("STREMTHRU_URL").map(|s| s.trim_end_matches('/').to_string());
+        let mediaflow_url = env_opt("MEDIAFLOW_URL").map(|s| s.trim_end_matches('/').to_string());
+        let tmdb_api_key = env_opt("TMDB_API_KEY");
+        let tmdb_access_token = env_opt("TMDB_ACCESS_TOKEN");
+        let tvdb_api_key = env_opt("TVDB_API_KEY");
 
         Ok(Self {
             port,
             base_url,
+            internal_url,
             secret_key,
+            secret_key_auto_generated,
             internal_secret,
             database_uri,
+            frontend_dir,
             addon_name,
             addon_id,
             addon_description,
             alternate_design,
             log_level,
+            log_format,
             max_addons,
             max_stream_expressions,
             max_stream_expression_length,
@@ -146,6 +167,7 @@ impl AppConfig {
             default_timeout_ms,
             disable_self_scraping,
             enable_search_api,
+            enable_nab_api,
             provide_stream_data,
             auth_users,
             stremthru_url,
@@ -164,36 +186,96 @@ impl AppConfig {
     }
 
     pub fn sqlite_path(&self) -> String {
-        if let Some(rest) = self.database_uri.strip_prefix("sqlite://") {
-            if rest == ":memory:" || rest.is_empty() {
-                return ":memory:".to_string();
-            }
-            rest.to_string()
-        } else {
-            self.database_uri.clone()
-        }
+        resolve_sqlite_path(&self.database_uri)
     }
 }
 
-fn env_bool(key: &str, default: bool) -> bool {
+fn resolve_sqlite_path(database_uri: &str) -> String {
+    if let Some(rest) = database_uri.strip_prefix("sqlite://") {
+        if rest == ":memory:" || rest.is_empty() {
+            return ":memory:".to_string();
+        }
+        rest.to_string()
+    } else {
+        database_uri.to_string()
+    }
+}
+
+fn parse_secret_key_hex(hex_str: &str) -> Result<[u8; 32], ConfigStartupError> {
+    let bytes = hex::decode(hex_str.trim())
+        .map_err(|e| ConfigStartupError(format!("Invalid SECRET_KEY hex string: {e}")))?;
+    if bytes.len() != 32 {
+        return Err(ConfigStartupError(format!(
+            "SECRET_KEY must be 64 hex characters (32 bytes), got {} bytes",
+            bytes.len()
+        )));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    Ok(arr)
+}
+
+fn resolve_secret_key(sqlite_path: &str) -> Result<([u8; 32], bool), ConfigStartupError> {
+    if let Some(hex_str) = env_opt("SECRET_KEY").or_else(|| env_opt("SESSION_SECRET")) {
+        return Ok((parse_secret_key_hex(&hex_str)?, false));
+    }
+
+    if cfg!(test) {
+        return Ok(([0x42u8; 32], true));
+    }
+
+    // Persist an auto-generated key next to the SQLite database so container restarts
+    // do not invalidate existing encrypted user credentials and playback tokens.
+    if sqlite_path != ":memory:" {
+        if let Some(parent) = Path::new(sqlite_path).parent() {
+            let key_file = if parent.as_os_str().is_empty() {
+                Path::new(".secret_key").to_path_buf()
+            } else {
+                parent.join(".secret_key")
+            };
+            if let Ok(existing) = std::fs::read_to_string(&key_file) {
+                if let Ok(parsed) = parse_secret_key_hex(&existing) {
+                    return Ok((parsed, true));
+                }
+            }
+            let mut arr = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut arr);
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&key_file, hex::encode(arr));
+            return Ok((arr, true));
+        }
+    }
+
+    let mut arr = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut arr);
+    Ok((arr, true))
+}
+
+fn env_opt(key: &str) -> Option<String> {
     env::var(key)
         .ok()
-        .map(|v| matches!(v.trim().to_lowercase().as_str(), "true" | "1" | "yes"))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    env_opt(key)
+        .and_then(|v| match v.to_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        })
         .unwrap_or(default)
 }
 
 fn env_usize(key: &str, default: usize) -> usize {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+    env_opt(key).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 fn env_u64(key: &str, default: u64) -> u64 {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+    env_opt(key).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 fn parse_auth_users(raw: &str) -> HashMap<String, String> {

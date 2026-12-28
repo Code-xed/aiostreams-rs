@@ -6,12 +6,25 @@ services:
     container_name: aiostreams-rs
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "${PORT:-3000}:${PORT:-3000}"
     environment:
-      - PORT=3000
-      - BASE_URL=http://localhost:3000
-      - SECRET_KEY=${SECRET_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
-      - DATABASE_URI=sqlite:///app/data/aiostreams.db
-      - FRONTEND_DIR=/app/frontend/dist
+      PORT: ${PORT:-3000}
+      BASE_URL: ${BASE_URL:-http://localhost:3000}
+      INTERNAL_URL: ${INTERNAL_URL:-http://127.0.0.1:3000}
+      SECRET_KEY: ${SECRET_KEY:-}
+      INTERNAL_SECRET: ${INTERNAL_SECRET:-}
+      DATABASE_URI: ${DATABASE_URI:-sqlite:///app/data/aiostreams.db}
+      FRONTEND_DIR: ${FRONTEND_DIR:-/app/frontend/dist}
+      ADDON_NAME: ${ADDON_NAME:-AIOStreams-RS}
+      ADDON_ID: ${ADDON_ID:-com.aiostreams.rs}
+      ADDON_DESCRIPTION: ${ADDON_DESCRIPTION:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      TMDB_ACCESS_TOKEN: ${TMDB_ACCESS_TOKEN:-}
+      TVDB_API_KEY: ${TVDB_API_KEY:-}
+      STREMTHRU_URL: ${STREMTHRU_URL:-}
+      MEDIAFLOW_URL: ${MEDIAFLOW_URL:-}
+      TEMPLATE_URLS: ${TEMPLATE_URLS:-}
     volumes:
       - ./data:/app/data

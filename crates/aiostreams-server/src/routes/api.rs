@@ -181,7 +181,7 @@ async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, Serv
             "alternateDesign": GLOBAL_CONFIG.alternate_design,
             "protected": !GLOBAL_CONFIG.auth_users.is_empty(),
             "searchApiDisabled": !GLOBAL_CONFIG.enable_search_api,
-            "nabApiDisabled": false,
+            "nabApiDisabled": !GLOBAL_CONFIG.enable_nab_api,
             "analyticsEnabled": false,
             "userAnalyticsEnabled": false,
             "configSessionsEnabled": false,
@@ -1037,6 +1037,12 @@ async fn nab_handler(
     q: NabQuery,
     is_newznab: bool,
 ) -> Result<Response, ServerError> {
+    if !GLOBAL_CONFIG.enable_nab_api {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::Forbidden,
+            "Torznab/Newznab API is disabled on this instance",
+        )));
+    }
     let mode = q.t.as_deref().unwrap_or("caps");
     if mode == "caps" {
         let xml = build_nab_caps_xml(is_newznab);

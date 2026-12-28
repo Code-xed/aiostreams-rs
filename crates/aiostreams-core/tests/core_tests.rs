@@ -727,3 +727,65 @@ fn test_digital_release_filter() {
     ctx.metadata.as_mut().unwrap().days_since_release = Some(-1); // within tolerance of 2 days
     assert_eq!(filterer.filter(vec![stream], &ctx).len(), 1);
 }
+
+#[test]
+fn test_app_config_env_validation() {
+    use aiostreams_core::{AppConfig, GLOBAL_CONFIG};
+    let _ = &*GLOBAL_CONFIG;
+
+    struct EnvGuard(&'static str, Option<String>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+    let save = |k: &'static str| EnvGuard(k, std::env::var(k).ok());
+
+    let _g_port = save("PORT");
+    let _g_base = save("BASE_URL");
+    let _g_int = save("INTERNAL_URL");
+    let _g_db = save("DATABASE_URI");
+    let _g_sk = save("SECRET_KEY");
+    let _g_ss = save("SESSION_SECRET");
+    let _g_self = save("DISABLE_SELF_SCRAPING");
+
+    // Empty vars should fall back cleanly to defaults
+    std::env::set_var("PORT", "");
+    std::env::set_var("BASE_URL", "");
+    std::env::set_var("INTERNAL_URL", "");
+    std::env::set_var("DATABASE_URI", "");
+    std::env::set_var("DISABLE_SELF_SCRAPING", "");
+    std::env::remove_var("SECRET_KEY");
+    std::env::remove_var("SESSION_SECRET");
+    let cfg = AppConfig::from_env().expect("defaults on empty vars");
+    assert_eq!(cfg.port, 3000);
+    assert_eq!(cfg.base_url, "http://localhost:3000");
+    assert_eq!(cfg.internal_url, "http://127.0.0.1:3000");
+    assert!(cfg.disable_self_scraping);
+
+    // Invalid BASE_URL without scheme fails cleanly
+    std::env::set_var("BASE_URL", "aio.example.com");
+    assert!(AppConfig::from_env().is_err());
+    std::env::set_var("BASE_URL", "https://aio.example.com/");
+    let cfg2 = AppConfig::from_env().expect("trailing slash trimmed");
+    assert_eq!(cfg2.base_url, "https://aio.example.com");
+
+    // PostgreSQL URI rejected clearly on SQLite build
+    std::env::set_var("DATABASE_URI", "postgres://user:pass@db:5432/aio");
+    assert!(AppConfig::from_env().is_err());
+    std::env::remove_var("DATABASE_URI");
+
+    // Invalid SECRET_KEY rejected; valid SESSION_SECRET accepted
+    std::env::set_var("SECRET_KEY", "not-hex");
+    assert!(AppConfig::from_env().is_err());
+    std::env::remove_var("SECRET_KEY");
+    std::env::set_var(
+        "SESSION_SECRET",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
+    let cfg3 = AppConfig::from_env().expect("SESSION_SECRET alias");
+    assert!(!cfg3.secret_key_auto_generated);
+}

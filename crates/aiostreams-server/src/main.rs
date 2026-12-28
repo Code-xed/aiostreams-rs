@@ -23,7 +23,7 @@ use crate::state::AppState;
 
 fn detect_frontend_dir() -> Option<PathBuf> {
     let candidates = [
-        std::env::var("FRONTEND_DIR").ok().map(PathBuf::from),
+        GLOBAL_CONFIG.frontend_dir.as_deref().map(PathBuf::from),
         Some(PathBuf::from("./frontend/dist")),
         Some(PathBuf::from("/app/frontend/dist")),
     ];
@@ -62,11 +62,30 @@ async fn logo_handler(State(state): State<AppState>) -> Response {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(GLOBAL_CONFIG.log_level.as_str()));
-    fmt().with_env_filter(filter).init();
+    let cfg = match aiostreams_core::AppConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Configuration error: {e}");
+            std::process::exit(1);
+        }
+    };
 
-    let db = Database::open(&GLOBAL_CONFIG.sqlite_path())?;
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(cfg.log_level.as_str()));
+    if cfg.log_format == "json" {
+        fmt().json().with_env_filter(filter).init();
+    } else {
+        fmt().with_env_filter(filter).init();
+    }
+
+    if cfg.secret_key_auto_generated {
+        tracing::warn!(
+            "SECRET_KEY was not provided; using auto-persisted key alongside {}. Set a 64-char hex SECRET_KEY in production.",
+            cfg.sqlite_path()
+        );
+    }
+
+    let db = Database::open(&cfg.sqlite_path())?;
     let http = reqwest::Client::builder()
         .user_agent(format!("AIOStreams-RS/{AIOSTREAMS_VERSION}"))
         .build()?;

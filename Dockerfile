@@ -50,7 +50,8 @@ COPY --from=frontend-builder /ui/packages/frontend/dist /app/frontend/dist
 ENV PORT=3000 \
     DATABASE_URI=sqlite:///app/data/aiostreams.db \
     FRONTEND_DIR=/app/frontend/dist \
-    RUST_LOG=info
+    LOG_LEVEL=info \
+    LOG_FORMAT=text
 
 VOLUME ["/app/data"]
 EXPOSE 3000
