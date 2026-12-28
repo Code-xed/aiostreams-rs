@@ -452,7 +452,7 @@ async fn submit_report(
 }
 
 #[derive(Debug, Deserialize)]
-struct GDriveExchangeBody {
+pub struct GDriveExchangeBody {
     code: Option<String>,
 }
 
@@ -511,7 +511,7 @@ pub async fn gdrive_oauth_exchange(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ProxyGenerateBody {
+pub struct ProxyGenerateBody {
     url: String,
     filename: Option<String>,
     request_headers: Option<HashMap<String, String>>,
@@ -567,7 +567,7 @@ pub async fn user_verify(
 }
 
 #[derive(Debug, Deserialize)]
-struct UserAnalyticsQuery {
+pub struct UserAnalyticsQuery {
     range: Option<String>,
 }
 
