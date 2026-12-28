@@ -3,7 +3,7 @@ use dashmap::DashMap;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -88,7 +88,6 @@ pub struct MediaInfoProber {
     jobs: DashMap<String, LiveJobEntry>,
     events: broadcast::Sender<Option<String>>,
     ffprobe_missing: AtomicBool,
-    total_probes: AtomicU64,
 }
 
 pub static MEDIA_INFO_PROBER: Lazy<MediaInfoProber> = Lazy::new(|| {
@@ -97,7 +96,6 @@ pub static MEDIA_INFO_PROBER: Lazy<MediaInfoProber> = Lazy::new(|| {
         jobs: DashMap::new(),
         events: tx,
         ffprobe_missing: AtomicBool::new(false),
-        total_probes: AtomicU64::new(0),
     }
 });
 
@@ -240,7 +238,6 @@ impl MediaInfoProber {
                 cancel_notify: cancel_notify.clone(),
             },
         );
-        self.total_probes.fetch_add(1, Ordering::Relaxed);
         let _ = self.events.send(None);
 
         let started = Instant::now();
@@ -256,68 +253,70 @@ impl MediaInfoProber {
         ]);
         cmd.kill_on_drop(true);
 
-        let mut outcome = "failed".to_string();
-        let mut err_msg: Option<String> = None;
-        let mut info_json: Option<Value> = None;
-        let mut tracks_count: Option<i64> = None;
-
-        tokio::select! {
-            _ = cancel_notify.notified() => {
-                outcome = "cancelled".to_string();
-                err_msg = Some("Cancelled from dashboard".to_string());
-            }
-            _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
-                outcome = "timeout".to_string();
-                err_msg = Some(format!("ffprobe exceeded {timeout_secs}s timeout"));
-            }
-            res = cmd.output() => {
-                match res {
-                    Ok(output) if output.status.success() => {
-                        self.ffprobe_missing.store(false, Ordering::Relaxed);
-                        match serde_json::from_slice::<Value>(&output.stdout) {
-                            Ok(parsed) => {
-                                let tracks = parsed
-                                    .get("streams")
-                                    .and_then(|s| s.as_array())
-                                    .map(|a| a.len() as i64)
-                                    .unwrap_or(0);
-                                tracks_count = Some(tracks);
-                                if tracks == 0 {
-                                    outcome = "empty".to_string();
-                                } else {
-                                    outcome = "stored".to_string();
-                                    info_json = Some(parsed);
-                                }
-                            }
-                            Err(e) => {
-                                outcome = "failed".to_string();
-                                err_msg = Some(format!("Invalid ffprobe JSON: {e}"));
+        let (outcome, err_msg, info_json, tracks_count) = tokio::select! {
+            _ = cancel_notify.notified() => (
+                "cancelled".to_string(),
+                Some("Cancelled from dashboard".to_string()),
+                None,
+                None,
+            ),
+            _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => (
+                "timeout".to_string(),
+                Some(format!("ffprobe exceeded {timeout_secs}s timeout")),
+                None,
+                None,
+            ),
+            res = cmd.output() => match res {
+                Ok(output) if output.status.success() => {
+                    self.ffprobe_missing.store(false, Ordering::Relaxed);
+                    match serde_json::from_slice::<Value>(&output.stdout) {
+                        Ok(parsed) => {
+                            let tracks = parsed
+                                .get("streams")
+                                .and_then(|s| s.as_array())
+                                .map(|a| a.len() as i64)
+                                .unwrap_or(0);
+                            if tracks == 0 {
+                                ("empty".to_string(), None, None, Some(tracks))
+                            } else {
+                                ("stored".to_string(), None, Some(parsed), Some(tracks))
                             }
                         }
-                    }
-                    Ok(output) => {
-                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                        outcome = if cancelled.load(Ordering::SeqCst) {
-                            "cancelled".to_string()
-                        } else {
-                            "failed".to_string()
-                        };
-                        err_msg = Some(if stderr.is_empty() {
-                            format!("ffprobe exited with status {}", output.status)
-                        } else {
-                            stderr
-                        });
-                    }
-                    Err(e) => {
-                        if e.kind() == std::io::ErrorKind::NotFound {
-                            self.ffprobe_missing.store(true, Ordering::Relaxed);
-                        }
-                        outcome = "failed".to_string();
-                        err_msg = Some(format!("Failed to launch ffprobe ({ffprobe_path}): {e}"));
+                        Err(e) => (
+                            "failed".to_string(),
+                            Some(format!("Invalid ffprobe JSON: {e}")),
+                            None,
+                            None,
+                        ),
                     }
                 }
-            }
-        }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    let oc = if cancelled.load(Ordering::SeqCst) {
+                        "cancelled".to_string()
+                    } else {
+                        "failed".to_string()
+                    };
+                    let msg = if stderr.is_empty() {
+                        format!("ffprobe exited with status {}", output.status)
+                    } else {
+                        stderr
+                    };
+                    (oc, Some(msg), None, None)
+                }
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        self.ffprobe_missing.store(true, Ordering::Relaxed);
+                    }
+                    (
+                        "failed".to_string(),
+                        Some(format!("Failed to launch ffprobe ({ffprobe_path}): {e}")),
+                        None,
+                        None,
+                    )
+                }
+            },
+        };
 
         let finished_ms = Utc::now().timestamp_millis();
         let read_ms = started.elapsed().as_millis() as i64;
