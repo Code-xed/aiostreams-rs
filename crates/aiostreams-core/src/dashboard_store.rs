@@ -2404,12 +2404,75 @@ impl Database {
         .await
     }
 
+    pub async fn media_info_load_cache(&self) -> Result<Vec<(String, String, String, Value)>, ApiError> {
+        self.run_db(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT release_key, file, origin, info_json FROM media_info ORDER BY updated_at DESC LIMIT 20000",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .flatten()
+                .filter_map(|(rk, file, origin, info_s)| {
+                    serde_json::from_str::<Value>(&info_s)
+                        .ok()
+                        .map(|info| (rk, file, origin, info))
+                })
+                .collect();
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn media_info_upsert_backfill(
+        &self,
+        release_key: &str,
+        file: &str,
+        origin: &str,
+        size: Option<i64>,
+        info_json: &Value,
+    ) -> Result<(), ApiError> {
+        let rk_s = release_key.to_string();
+        let file_s = file.to_string();
+        let origin_s = origin.to_string();
+        let info = info_json.to_string();
+        let now_ms = Utc::now().timestamp_millis();
+        self.run_db(move |c| {
+            c.execute(
+                "INSERT INTO media_info (release_key, file, origin, kind, release_files, size, title, info_json, version, listed, created_at, updated_at)
+                 VALUES (?1,?2,?3,'torrent',1,?4,NULL,?5,1,1,?6,?6)
+                 ON CONFLICT(release_key, file, origin) DO UPDATE SET
+                   info_json = excluded.info_json,
+                   size = COALESCE(excluded.size, media_info.size),
+                   updated_at = excluded.updated_at",
+                params![rk_s, file_s, origin_s, size, info, now_ms],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn media_info_summary(
         &self,
         ffprobe_path: &str,
         ffprobe_version: Option<String>,
         ffprobe_missing: bool,
         probing: bool,
+        lookups: Value,
+        probe_on: Vec<String>,
+        storing_probes: bool,
+        backfill_sources: Vec<String>,
     ) -> Result<Value, ApiError> {
         let ff_path = ffprobe_path.to_string();
         self.run_db(move |c| {
@@ -2542,6 +2605,10 @@ impl Database {
                 .collect();
             recent_ms.reverse();
 
+            let pending: serde_json::Map<String, Value> = backfill_sources
+                .iter()
+                .map(|s| (s.clone(), json!(0)))
+                .collect();
             Ok(json!({
                 "stored": {
                     "total": stored_total,
@@ -2549,16 +2616,11 @@ impl Database {
                     "byOrigin": by_origin,
                 },
                 "backfill": {
-                    "sources": ["stremthru"],
-                    "pending": { "stremthru": 0 },
+                    "sources": backfill_sources,
+                    "pending": pending,
                     "dropped": {},
                 },
-                "lookups": {
-                    "hits": 0,
-                    "misses": 0,
-                    "errors": 0,
-                    "hourly": vec![0; 24],
-                },
+                "lookups": lookups,
                 "day": {
                     "attempts": day_attempts,
                     "stored": *day_counts.get("stored").unwrap_or(&0),
@@ -2588,8 +2650,8 @@ impl Database {
                     "missing": ffprobe_missing,
                 },
                 "probing": probing,
-                "probeOn": ["stremio", "jellyfin", "library"],
-                "storingProbes": true,
+                "probeOn": probe_on,
+                "storingProbes": storing_probes,
                 "lookupHost": Value::Null,
                 "sharing": {
                     "enabled": false,

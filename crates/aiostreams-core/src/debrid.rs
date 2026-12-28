@@ -1573,12 +1573,42 @@ async fn check_via_stremthru(
                         .and_then(|v| v.as_str())
                         .map(|s| s == "cached")
                         .unwrap_or(false);
+                    let mut parsed_files = Vec::new();
+                    if let Some(arr) = item.get("files").and_then(|v| v.as_array()) {
+                        for (idx, f) in arr.iter().enumerate() {
+                            let name = f
+                                .get("path")
+                                .or_else(|| f.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let sz = f.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if let Some(mi) = f.get("media_info").filter(|v| !v.is_null()) {
+                                crate::media_info::MEDIA_INFO_PROBER.record_stremthru_file(
+                                    hash,
+                                    &name,
+                                    (sz > 0).then_some(sz),
+                                    mi,
+                                );
+                            }
+                            parsed_files.push(DebridFile {
+                                id: f.get("id").and_then(|v| v.as_str()).map(str::to_string),
+                                name,
+                                size: sz,
+                                index: f
+                                    .get("index")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n as usize)
+                                    .or(Some(idx)),
+                            });
+                        }
+                    }
                     results.insert(
                         hash.to_lowercase(),
                         DebridMagnetCheckResult {
                             hash: hash.to_lowercase(),
                             cached,
-                            files: Vec::new(),
+                            files: parsed_files,
                         },
                     );
                 }

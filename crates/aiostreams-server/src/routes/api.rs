@@ -784,6 +784,27 @@ async fn builtin_proxy(
         .await
         .map_err(|e| ApiError::with_message(ErrorCode::UpstreamError, e.to_string()))?;
 
+    let is_initial_range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|r| r.starts_with("bytes=0-"));
+    if is_initial_range && !filename.is_empty() {
+        aiostreams_core::media_info::MEDIA_INFO_PROBER.queue_background_probe(
+            aiostreams_core::media_info::ProbeRequest {
+                url: payload.url.clone(),
+                release_key: None,
+                file: Some(filename.clone()),
+                path: Some("stremio".to_string()),
+                kind: Some("torrent".to_string()),
+                reader: Some("http".to_string()),
+                origin: Some("local".to_string()),
+                title: None,
+                size: upstream.content_length().map(|n| n as i64),
+            },
+            payload.request_headers.clone(),
+        );
+    }
+
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_len = upstream.content_length().unwrap_or(0);
@@ -1281,6 +1302,35 @@ async fn debrid_playback(
         false,
     )
     .await?;
+
+    if !target_url.contains("/api/v1/proxy/") {
+        let (rk, kind, sz) = match &parsed.file_info {
+            aiostreams_core::debrid::FileInfo::Torrent { hash, size, .. } => (
+                Some(format!("btih:{}", hash.to_ascii_lowercase())),
+                "torrent".to_string(),
+                size.map(|n| n as i64),
+            ),
+            aiostreams_core::debrid::FileInfo::Usenet { hash, size, .. } => (
+                hash.as_ref().map(|h| format!("nh1:{}", h.to_ascii_lowercase())),
+                "usenet".to_string(),
+                size.map(|n| n as i64),
+            ),
+        };
+        aiostreams_core::media_info::MEDIA_INFO_PROBER.queue_background_probe(
+            aiostreams_core::media_info::ProbeRequest {
+                url: target_url.clone(),
+                release_key: rk,
+                file: Some(parsed.filename.clone()),
+                path: Some("stremio".to_string()),
+                kind: Some(kind),
+                reader: Some("http".to_string()),
+                origin: Some("local".to_string()),
+                title: None,
+                size: sz,
+            },
+            None,
+        );
+    }
 
     Ok(Redirect::temporary(&target_url).into_response())
 }

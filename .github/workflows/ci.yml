@@ -123,7 +123,7 @@ jobs:
           curl -fsS -b /tmp/cookies.txt -X POST http://127.0.0.1:3001/api/v1/dashboard/arr/repairs/run -H 'Content-Type: application/json' -d '{}' | grep -q '"checked"'
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/blocklist | grep -q '"github-gist"'
           curl -fsS -b /tmp/cookies.txt -o /dev/null http://127.0.0.1:3001/api/v1/dashboard/blocklist/export
-          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info | grep -q '"ffprobe"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info | grep -q '"eligible"'
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info/live | grep -q '"limits"'
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info/probes | grep -q '"items"'
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info/files | grep -q '"items"'

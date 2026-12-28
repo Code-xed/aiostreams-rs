@@ -128,6 +128,9 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = state.db.sync_stream_bans().await {
         tracing::warn!("Failed to sync stream bans on startup: {e}");
     }
+    aiostreams_core::media_info::MEDIA_INFO_PROBER
+        .init_db(state.db.clone())
+        .await;
     tokio::spawn(async {
         aiostreams_core::telemetry::SYSTEM_METRICS.record_sample();
         let boot_until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);

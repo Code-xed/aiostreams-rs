@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use aiostreams_core::config::GLOBAL_CONFIG;
 use aiostreams_core::crypto::generate_uuid;
 use aiostreams_core::media_info::{
-    configured_ffprobe_path, configured_probe_enabled, ffprobe_version, ProbeRequest,
+    configured_backfill_sources, configured_ffprobe_path, configured_probe_enabled,
+    configured_probe_on, configured_store_probes, ffprobe_version, ProbeRequest,
     MEDIA_INFO_PROBER,
 };
 use aiostreams_core::telemetry::{
@@ -2425,7 +2426,16 @@ async fn media_info_summary(State(state): State<AppState>) -> Result<impl IntoRe
     let probing = configured_probe_enabled();
     let summary = state
         .db
-        .media_info_summary(&ffprobe_path, version, missing, probing)
+        .media_info_summary(
+            &ffprobe_path,
+            version,
+            missing,
+            probing,
+            MEDIA_INFO_PROBER.lookup_activity(),
+            configured_probe_on(),
+            configured_store_probes(),
+            configured_backfill_sources(),
+        )
         .await?;
     Ok(ApiResponse::ok(summary))
 }

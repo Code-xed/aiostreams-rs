@@ -456,6 +456,8 @@ impl AioStreams {
         .await;
         timings.service_wrap_ms = sw_start.elapsed().as_millis() as u64;
 
+        crate::media_info::MEDIA_INFO_PROBER.apply_to_streams(&mut streams);
+
         if has_new_wrapped {
             let f_start = Instant::now();
             streams = filterer.filter(streams, &ctx);
