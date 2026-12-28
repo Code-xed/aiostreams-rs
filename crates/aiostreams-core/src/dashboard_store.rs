@@ -187,6 +187,41 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), ApiError> {
             config_enc TEXT NOT NULL,
             artifacts_json TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS media_info (
+            release_key TEXT NOT NULL,
+            file TEXT NOT NULL,
+            origin TEXT NOT NULL DEFAULT 'local',
+            kind TEXT NOT NULL DEFAULT 'torrent',
+            release_files INTEGER NOT NULL DEFAULT 1,
+            size INTEGER,
+            title TEXT,
+            info_json TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1,
+            listed INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (release_key, file, origin)
+        );
+        CREATE INDEX IF NOT EXISTS idx_media_info_origin ON media_info(origin, created_at);
+
+        CREATE TABLE IF NOT EXISTS media_info_probes (
+            id TEXT PRIMARY KEY,
+            release_key TEXT NOT NULL,
+            file TEXT NOT NULL,
+            path TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            reader TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            error TEXT,
+            queued_at INTEGER NOT NULL,
+            started_at INTEGER,
+            finished_at INTEGER NOT NULL,
+            read_ms INTEGER NOT NULL,
+            bytes_read INTEGER NOT NULL,
+            tracks INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_media_info_probes_finished ON media_info_probes(finished_at DESC);
         ",
     )
     .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))
@@ -2291,5 +2326,421 @@ impl Database {
                 Ok(())
             })
             .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn media_info_record_probe(
+        &self,
+        id: &str,
+        release_key: &str,
+        file: &str,
+        path: &str,
+        kind: &str,
+        reader: &str,
+        outcome: &str,
+        error: Option<&str>,
+        queued_at: i64,
+        started_at: Option<i64>,
+        finished_at: i64,
+        read_ms: i64,
+        bytes_read: i64,
+        tracks: Option<i64>,
+        info_json: Option<&Value>,
+        origin: &str,
+        size: Option<i64>,
+        title: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let id_s = id.to_string();
+        let rk_s = release_key.to_string();
+        let file_s = file.to_string();
+        let path_s = path.to_string();
+        let kind_s = kind.to_string();
+        let reader_s = reader.to_string();
+        let outcome_s = outcome.to_string();
+        let err_s = error.map(str::to_string);
+        let info_str = info_json.map(|v| v.to_string());
+        let origin_s = origin.to_string();
+        let title_s = title.map(str::to_string);
+
+        self.run_db(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO media_info_probes
+                 (id, release_key, file, path, kind, reader, outcome, error, queued_at, started_at, finished_at, read_ms, bytes_read, tracks)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    id_s,
+                    rk_s,
+                    file_s,
+                    path_s,
+                    kind_s,
+                    reader_s,
+                    outcome_s,
+                    err_s,
+                    queued_at,
+                    started_at,
+                    finished_at,
+                    read_ms,
+                    bytes_read,
+                    tracks,
+                ],
+            )
+            .map_err(db_err)?;
+
+            if let Some(info) = info_str {
+                c.execute(
+                    "INSERT INTO media_info (release_key, file, origin, kind, release_files, size, title, info_json, version, listed, created_at, updated_at)
+                     VALUES (?1,?2,?3,?4,1,?5,?6,?7,1,1,?8,?8)
+                     ON CONFLICT(release_key, file, origin) DO UPDATE SET
+                       info_json = excluded.info_json,
+                       size = COALESCE(excluded.size, media_info.size),
+                       title = COALESCE(excluded.title, media_info.title),
+                       updated_at = excluded.updated_at",
+                    params![rk_s, file_s, origin_s, kind_s, size, title_s, info, finished_at],
+                )
+                .map_err(db_err)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn media_info_summary(
+        &self,
+        ffprobe_path: &str,
+        ffprobe_version: Option<String>,
+        ffprobe_missing: bool,
+        probing: bool,
+    ) -> Result<Value, ApiError> {
+        let ff_path = ffprobe_path.to_string();
+        self.run_db(move |c| {
+            let now_ms = Utc::now().timestamp_millis();
+            let hour_ms = 3_600_000_i64;
+            let day_ms = 24 * hour_ms;
+            let this_hour = now_ms / hour_ms;
+            let day_from = (this_hour - 23) * hour_ms;
+            let week_from = now_ms - 7 * day_ms;
+            let stored_since = now_ms - day_ms;
+
+            let mut origin_stmt = c
+                .prepare(
+                    "SELECT origin, SUM(listed), SUM(CASE WHEN created_at >= ?1 THEN listed ELSE 0 END)
+                     FROM media_info GROUP BY origin",
+                )
+                .map_err(db_err)?;
+            let by_origin: Vec<Value> = origin_stmt
+                .query_map(params![stored_since], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    ))
+                })
+                .map_err(db_err)?
+                .filter_map(Result::ok)
+                .filter(|(_, files, _)| *files > 0)
+                .map(|(origin, files, last_day)| {
+                    json!({ "origin": origin, "files": files, "lastDay": last_day })
+                })
+                .collect();
+            let stored_total: i64 = by_origin
+                .iter()
+                .filter_map(|v| v.get("files").and_then(|x| x.as_i64()))
+                .sum();
+            let stored_last_day: i64 = by_origin
+                .iter()
+                .filter_map(|v| v.get("lastDay").and_then(|x| x.as_i64()))
+                .sum();
+
+            let mut day_counts: HashMap<String, i64> = HashMap::new();
+            let mut oc_stmt = c
+                .prepare(
+                    "SELECT outcome, COUNT(*) FROM media_info_probes WHERE finished_at >= ?1 GROUP BY outcome",
+                )
+                .map_err(db_err)?;
+            for row in oc_stmt
+                .query_map(params![day_from], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(db_err)?
+                .flatten()
+            {
+                day_counts.insert(row.0, row.1);
+            }
+            let day_attempts: i64 = day_counts.values().sum();
+
+            let mut durations: Vec<i64> = c
+                .prepare(
+                    "SELECT read_ms FROM media_info_probes
+                     WHERE finished_at >= ?1 AND outcome IN ('stored','sent','applied')
+                     ORDER BY read_ms ASC",
+                )
+                .map_err(db_err)?
+                .query_map(params![day_from], |r| r.get::<_, i64>(0))
+                .map_err(db_err)?
+                .filter_map(Result::ok)
+                .collect();
+            let median_ms = if durations.is_empty() {
+                Value::Null
+            } else {
+                json!(durations[durations.len() / 2])
+            };
+            let p95_ms = if durations.is_empty() {
+                Value::Null
+            } else {
+                let idx = ((durations.len() as f64) * 0.95).floor() as usize;
+                let clamped = idx.min(durations.len().saturating_sub(1));
+                json!(durations.swap_remove(clamped))
+            };
+
+            let mut hour_map: HashMap<i64, i64> = HashMap::new();
+            let mut hr_stmt = c
+                .prepare(
+                    "SELECT CAST(finished_at / ?1 AS INTEGER), COUNT(*) FROM media_info_probes
+                     WHERE finished_at >= ?2 GROUP BY 1",
+                )
+                .map_err(db_err)?;
+            for row in hr_stmt
+                .query_map(params![hour_ms, day_from], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(db_err)?
+                .flatten()
+            {
+                hour_map.insert(row.0, row.1);
+            }
+            let hourly: Vec<i64> = (0..24)
+                .map(|i| *hour_map.get(&(this_hour - 23 + i)).unwrap_or(&0))
+                .collect();
+
+            let mut path_counts: HashMap<String, i64> = HashMap::new();
+            let mut wk_stmt = c
+                .prepare(
+                    "SELECT path, COUNT(*) FROM media_info_probes WHERE finished_at >= ?1 GROUP BY path",
+                )
+                .map_err(db_err)?;
+            for row in wk_stmt
+                .query_map(params![week_from], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(db_err)?
+                .flatten()
+            {
+                path_counts.insert(row.0, row.1);
+            }
+            let week_attempts: i64 = path_counts.values().sum();
+
+            let mut recent_ms: Vec<i64> = c
+                .prepare(
+                    "SELECT read_ms FROM media_info_probes
+                     WHERE finished_at >= ?1 AND outcome IN ('stored','sent','applied')
+                     ORDER BY finished_at DESC LIMIT 40",
+                )
+                .map_err(db_err)?
+                .query_map(params![week_from], |r| r.get::<_, i64>(0))
+                .map_err(db_err)?
+                .filter_map(Result::ok)
+                .collect();
+            recent_ms.reverse();
+
+            Ok(json!({
+                "stored": {
+                    "total": stored_total,
+                    "lastDay": stored_last_day,
+                    "byOrigin": by_origin,
+                },
+                "backfill": {
+                    "sources": ["stremthru"],
+                    "pending": { "stremthru": 0 },
+                    "dropped": {},
+                },
+                "lookups": {
+                    "hits": 0,
+                    "misses": 0,
+                    "errors": 0,
+                    "hourly": vec![0; 24],
+                },
+                "day": {
+                    "attempts": day_attempts,
+                    "stored": *day_counts.get("stored").unwrap_or(&0),
+                    "sent": *day_counts.get("sent").unwrap_or(&0),
+                    "applied": *day_counts.get("applied").unwrap_or(&0),
+                    "empty": *day_counts.get("empty").unwrap_or(&0),
+                    "failed": *day_counts.get("failed").unwrap_or(&0),
+                    "timeout": *day_counts.get("timeout").unwrap_or(&0),
+                    "cancelled": *day_counts.get("cancelled").unwrap_or(&0),
+                    "medianMs": median_ms,
+                    "p95Ms": p95_ms,
+                    "hourly": hourly,
+                },
+                "week": {
+                    "attempts": week_attempts,
+                    "byPath": {
+                        "stremio": *path_counts.get("stremio").unwrap_or(&0),
+                        "jellyfin": *path_counts.get("jellyfin").unwrap_or(&0),
+                        "library": *path_counts.get("library").unwrap_or(&0),
+                        "shares": *path_counts.get("shares").unwrap_or(&0),
+                    },
+                },
+                "recentMs": recent_ms,
+                "ffprobe": {
+                    "path": ff_path,
+                    "version": ffprobe_version,
+                    "missing": ffprobe_missing,
+                },
+                "probing": probing,
+                "probeOn": ["stremio", "jellyfin", "library"],
+                "storingProbes": true,
+                "lookupHost": Value::Null,
+                "sharing": {
+                    "enabled": false,
+                    "stored": { "running": false },
+                },
+            }))
+        })
+        .await
+    }
+
+    pub async fn media_info_list_probes(
+        &self,
+        limit: usize,
+        offset: usize,
+        outcome: Option<String>,
+        path: Option<String>,
+        kind: Option<String>,
+        search: Option<String>,
+    ) -> Result<Value, ApiError> {
+        let lim = limit.clamp(1, 100);
+        self.run_db(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, release_key, file, path, kind, reader, outcome, error, queued_at, started_at, finished_at, bytes_read, tracks
+                     FROM media_info_probes ORDER BY finished_at DESC LIMIT 1000",
+                )
+                .map_err(db_err)?;
+            let q = search.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+            let mut filtered: Vec<Value> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, i64>(11)?,
+                        r.get::<_, Option<i64>>(12)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .flatten()
+                .filter(|(_, rk, file, p, k, _, oc, _, _, _, _, _, _)| {
+                    outcome.as_ref().is_none_or(|o| o == oc)
+                        && path.as_ref().is_none_or(|pv| pv == p)
+                        && kind.as_ref().is_none_or(|kv| kv == k)
+                        && q.as_ref().is_none_or(|qv| {
+                            rk.to_ascii_lowercase().contains(qv)
+                                || file.to_ascii_lowercase().contains(qv)
+                        })
+                })
+                .map(|(id, rk, file, p, k, reader, oc, err, qat, sat, fat, br, tr)| {
+                    json!({
+                        "id": id,
+                        "releaseKey": rk,
+                        "file": file,
+                        "path": p,
+                        "kind": k,
+                        "reader": reader,
+                        "outcome": oc,
+                        "error": err,
+                        "queuedAt": qat,
+                        "startedAt": sat,
+                        "finishedAt": fat,
+                        "bytesRead": br,
+                        "tracks": tr,
+                    })
+                })
+                .collect();
+            let total = filtered.len();
+            let items: Vec<Value> = filtered.drain(..).skip(offset).take(lim).collect();
+            Ok(json!({ "items": items, "total": total, "capped": total >= 1000 }))
+        })
+        .await
+    }
+
+    pub async fn media_info_list_files(
+        &self,
+        limit: usize,
+        offset: usize,
+        kind: Option<String>,
+        origin: Option<String>,
+        release_filter: Option<String>,
+        search: Option<String>,
+    ) -> Result<Value, ApiError> {
+        let lim = limit.clamp(1, 100);
+        self.run_db(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT release_key, file, origin, kind, release_files, size, title, info_json, version, created_at, updated_at
+                     FROM media_info ORDER BY updated_at DESC LIMIT 1000",
+                )
+                .map_err(db_err)?;
+            let q = search.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+            let mut filtered: Vec<Value> = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .flatten()
+                .filter(|(rk, file, orig, k, _, _, title, _, _, _, _)| {
+                    kind.as_ref().is_none_or(|kv| kv == k)
+                        && origin.as_ref().is_none_or(|ov| ov == orig)
+                        && release_filter.as_ref().is_none_or(|rf| rk.contains(rf))
+                        && q.as_ref().is_none_or(|qv| {
+                            rk.to_ascii_lowercase().contains(qv)
+                                || file.to_ascii_lowercase().contains(qv)
+                                || title.as_deref().unwrap_or("").to_ascii_lowercase().contains(qv)
+                        })
+                })
+                .map(|(rk, file, orig, k, rf, sz, title, info_s, ver, cat, uat)| {
+                    let info: Value = serde_json::from_str(&info_s).unwrap_or_else(|_| json!({}));
+                    json!({
+                        "releaseKey": rk,
+                        "file": file,
+                        "origin": orig,
+                        "kind": k,
+                        "releaseFiles": rf,
+                        "size": sz,
+                        "title": title,
+                        "nzbName": Value::Null,
+                        "info": info,
+                        "version": ver,
+                        "createdAt": cat,
+                        "updatedAt": uat,
+                        "keys": [rk],
+                    })
+                })
+                .collect();
+            let total = filtered.len();
+            let items: Vec<Value> = filtered.drain(..).skip(offset).take(lim).collect();
+            Ok(json!({ "items": items, "total": total, "capped": total >= 1000 }))
+        })
+        .await
     }
 }

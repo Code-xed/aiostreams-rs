@@ -121,8 +121,15 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/blocklist/export)" = "404"
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3001/api/v1/user/variants/evaluate -H 'Content-Type: application/json' -d '{}')" = "400"
           curl -fsS -b /tmp/cookies.txt -X POST http://127.0.0.1:3001/api/v1/dashboard/arr/repairs/run -H 'Content-Type: application/json' -d '{}' | grep -q '"checked"'
-          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/blocklist | grep -q '"sources"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/blocklist | grep -q '"github-gist"'
           curl -fsS -b /tmp/cookies.txt -o /dev/null http://127.0.0.1:3001/api/v1/dashboard/blocklist/export
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info | grep -q '"ffprobe"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info/live | grep -q '"limits"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info/probes | grep -q '"items"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/media-info/files | grep -q '"items"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/cookies.txt -X POST http://127.0.0.1:3001/api/v1/dashboard/media-info/jobs/missing-job/cancel)" = "404"
+          curl -fsS 'http://127.0.0.1:3001/api/v1/torznab/api?t=caps' | grep -q '<caps>'
+          curl -fsS 'http://127.0.0.1:3001/api/v1/newznab/api?t=caps' | grep -q '<caps>'
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'

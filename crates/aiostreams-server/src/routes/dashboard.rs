@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 
 use aiostreams_core::config::GLOBAL_CONFIG;
 use aiostreams_core::crypto::generate_uuid;
+use aiostreams_core::media_info::{
+    configured_ffprobe_path, configured_probe_enabled, ffprobe_version, ProbeRequest,
+    MEDIA_INFO_PROBER,
+};
 use aiostreams_core::telemetry::{
     LogQuery, LogRecord, StreamBanRecord, LOG_RING, STREAM_TRACKER, SYSTEM_METRICS, TASK_MANAGER,
 };
@@ -151,8 +155,9 @@ pub fn router() -> Router<AppState> {
         .route("/media-info", get(media_info_summary))
         .route("/media-info/live", get(media_info_live))
         .route("/media-info/live/stream", get(media_info_live_sse))
-        .route("/media-info/probes", get(media_info_page))
-        .route("/media-info/files", get(media_info_page))
+        .route("/media-info/probes", get(media_info_probes))
+        .route("/media-info/files", get(media_info_files))
+        .route("/media-info/probe", post(media_info_run_probe))
         .route("/media-info/share-stored", post(media_info_share))
         .route("/media-info/jobs/{id}/cancel", post(media_info_job_cancel))
         .route("/shares/fuse/status", get(fuse_status))
@@ -1353,7 +1358,59 @@ async fn build_blocklist_snapshot(state: &AppState) -> Result<Value, ApiError> {
         "counts": { "total": total, "overrides": overrides },
         "sources": sources,
         "targets": targets,
-        "providers": [],
+        "providers": [
+            {
+                "id": "github-gist",
+                "label": "GitHub Gist",
+                "capabilities": {
+                    "multiFile": true,
+                    "binary": false,
+                    "maxBytesPerFile": 39845888
+                },
+                "fields": [
+                    {
+                        "key": "token",
+                        "label": "GitHub token",
+                        "type": "password",
+                        "required": true,
+                        "secret": true,
+                        "editPlaceholder": "(unchanged)",
+                        "help": "Fine-grained tokens are recommended; the classic gist scope grants write access to all your gists."
+                    },
+                    {
+                        "key": "gistId",
+                        "label": "Gist ID",
+                        "type": "text",
+                        "help": "Leave blank to create a new gist on the first push.",
+                        "editHelp": "Clear to create a fresh gist on the next push."
+                    },
+                    {
+                        "key": "createPublic",
+                        "label": "Create as public gist",
+                        "type": "switch",
+                        "default": false,
+                        "help": "Secret gists are still readable by anyone with the URL, they just aren't listed."
+                    }
+                ]
+            },
+            {
+                "id": "webhook",
+                "label": "Webhook URL",
+                "capabilities": {
+                    "multiFile": false,
+                    "binary": false
+                },
+                "fields": [
+                    {
+                        "key": "url",
+                        "label": "Webhook URL",
+                        "type": "text",
+                        "required": true,
+                        "placeholder": "https://example.com/blocklist"
+                    }
+                ]
+            }
+        ],
         "settings": settings,
         "publicExportEnv": {
             "publicExport": Value::Null,
@@ -1432,19 +1489,7 @@ async fn refresh_all_blocklist_sources(state: &AppState) -> Result<(usize, usize
         match state.http.get(&url).timeout(Duration::from_secs(15)).send().await {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(text) = resp.text().await {
-                    let mut parsed_entries = Vec::new();
-                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                        if let Some(arr) = v.get("entries").and_then(|x| x.as_array()).or_else(|| v.as_array()) {
-                            for item in arr {
-                                if let Some(key) = item.get("key").or_else(|| item.get("hash")).and_then(|s| s.as_str()) {
-                                    let kind = item.get("kind").and_then(|s| s.as_str()).unwrap_or("torrent");
-                                    let verdict = item.get("verdict").and_then(|s| s.as_str()).unwrap_or("dead");
-                                    let reason = item.get("reason").and_then(|s| s.as_str()).map(|s| s.to_string());
-                                    parsed_entries.push((key.to_string(), kind.to_string(), verdict.to_string(), reason));
-                                }
-                            }
-                        }
-                    }
+                    let parsed_entries = parse_blocklist_payload(&text);
                     let _ = state.db.blocklist_replace_source_entries(&id, parsed_entries, "ok").await;
                     ok_cnt += 1;
                 } else {
@@ -1546,17 +1591,96 @@ async fn blocklist_refresh_sources(
     Ok(ApiResponse::ok(snap))
 }
 
+fn parse_blocklist_payload(text: &str) -> Vec<(String, String, String, Option<String>)> {
+    let mut parsed_entries = Vec::new();
+    let infer_kind = |k: &str| -> &'static str {
+        if k.starts_with("wd1:") || k.starts_with("nh1:") {
+            "usenet"
+        } else {
+            "torrent"
+        }
+    };
+    let push_obj = |item: &Value, out: &mut Vec<(String, String, String, Option<String>)>| {
+        if let Some(key) = item
+            .get("key")
+            .or_else(|| item.get("fingerprint"))
+            .or_else(|| item.get("hash"))
+            .and_then(|s| s.as_str())
+        {
+            let kind = item
+                .get("kind")
+                .and_then(|s| s.as_str())
+                .unwrap_or_else(|| infer_kind(key));
+            let verdict = item
+                .get("verdict")
+                .and_then(|s| s.as_str())
+                .unwrap_or("dead");
+            let reason = item
+                .get("reason")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string());
+            out.push((
+                key.to_string(),
+                kind.to_string(),
+                verdict.to_string(),
+                reason,
+            ));
+        }
+    };
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        if let Some(arr) = v
+            .get("entries")
+            .and_then(|x| x.as_array())
+            .or_else(|| v.as_array())
+        {
+            for item in arr {
+                push_obj(item, &mut parsed_entries);
+            }
+            return parsed_entries;
+        }
+    }
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('{') {
+            if let Ok(item) = serde_json::from_str::<Value>(line) {
+                push_obj(&item, &mut parsed_entries);
+            }
+        } else {
+            parsed_entries.push((
+                line.to_string(),
+                infer_kind(line).to_string(),
+                "dead".to_string(),
+                None,
+            ));
+        }
+    }
+    parsed_entries
+}
+
 async fn blocklist_create_target(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("webhook");
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Webhook Target");
+    let provider = body
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("github-gist")
+        .to_string();
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Publish Target")
+        .to_string();
     let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-    let interval = body.get("intervalSeconds").and_then(|v| v.as_i64()).unwrap_or(21_600);
+    let interval = body
+        .get("intervalSeconds")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(21_600);
     state
         .db
-        .blocklist_upsert_target(None, provider, name, enabled, interval, body)
+        .blocklist_upsert_target(None, &provider, &name, enabled, interval, body)
         .await?;
     Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
 }
@@ -1566,13 +1690,24 @@ async fn blocklist_patch_target(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("webhook");
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Target");
+    let provider = body
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("github-gist")
+        .to_string();
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Target")
+        .to_string();
     let enabled = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-    let interval = body.get("intervalSeconds").and_then(|v| v.as_i64()).unwrap_or(21_600);
+    let interval = body
+        .get("intervalSeconds")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(21_600);
     state
         .db
-        .blocklist_upsert_target(Some(id), provider, name, enabled, interval, body)
+        .blocklist_upsert_target(Some(id), &provider, &name, enabled, interval, body)
         .await?;
     Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
 }
@@ -1589,34 +1724,140 @@ async fn blocklist_publish_target(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let Some((provider, cfg)) = state.db.blocklist_get_target_config(&id).await? else {
+    let Some((provider, mut cfg)) = state.db.blocklist_get_target_config(&id).await? else {
         return Err(ServerError(ApiError::new(ErrorCode::NotFound)));
     };
     let payload = state.db.blocklist_export_ndjson("local", "native").await?;
-    let target_url = cfg.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let (ok, err) = if target_url.is_empty() {
-        (false, Some("No target URL configured".to_string()))
+    let mut artifact_url: Option<String> = None;
+    let filename = if provider == "github-gist" {
+        "blocklist-local.ndjson".to_string()
     } else {
-        match state
-            .http
-            .post(target_url)
-            .header(header::CONTENT_TYPE, "application/x-ndjson")
-            .body(payload)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => (true, None),
-            Ok(resp) => (false, Some(format!("HTTP {}", resp.status()))),
-            Err(e) => (false, Some(e.to_string())),
+        format!("{provider}.ndjson")
+    };
+    let (ok, err) = if provider == "github-gist" {
+        let token = cfg
+            .get("token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if token.is_empty() {
+            (false, Some("GitHub token is required".to_string()))
+        } else {
+            let gist_id = cfg
+                .get("gistId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let create_public = cfg
+                .get("createPublic")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (req, is_create) = match &gist_id {
+                Some(gid) => (
+                    state.http.patch(format!("https://api.github.com/gists/{gid}")).json(&json!({
+                        "files": { filename.clone(): { "content": payload } }
+                    })),
+                    false,
+                ),
+                None => (
+                    state.http.post("https://api.github.com/gists").json(&json!({
+                        "description": "AIOStreams release blocklist",
+                        "public": create_public,
+                        "files": { filename.clone(): { "content": payload } }
+                    })),
+                    true,
+                ),
+            };
+            match req
+                .bearer_auth(&token)
+                .header(header::USER_AGENT, "AIOStreams-RS")
+                .header(header::ACCEPT, "application/vnd.github+json")
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                    let new_gid = body
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or(gist_id);
+                    let owner = body
+                        .get("owner")
+                        .and_then(|o| o.get("login"))
+                        .and_then(|v| v.as_str());
+                    if let (Some(login), Some(gid)) = (owner, new_gid.as_deref()) {
+                        artifact_url = Some(format!(
+                            "https://gist.githubusercontent.com/{login}/{gid}/raw/{filename}"
+                        ));
+                    }
+                    if is_create {
+                        if let Some(gid) = new_gid {
+                            if let Some(obj) = cfg.as_object_mut() {
+                                obj.insert("gistId".to_string(), json!(gid));
+                            }
+                            let name = cfg
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("GitHub Gist")
+                                .to_string();
+                            let enabled = cfg
+                                .get("enabled")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                            let interval = cfg
+                                .get("intervalSeconds")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(21_600);
+                            let _ = state
+                                .db
+                                .blocklist_upsert_target(
+                                    Some(id.clone()),
+                                    &provider,
+                                    &name,
+                                    enabled,
+                                    interval,
+                                    cfg,
+                                )
+                                .await;
+                        }
+                    }
+                    (true, None)
+                }
+                Ok(resp) => (false, Some(format!("GitHub HTTP {}", resp.status()))),
+                Err(e) => (false, Some(e.to_string())),
+            }
+        }
+    } else {
+        let target_url = cfg.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if target_url.is_empty() {
+            (false, Some("No target URL configured".to_string()))
+        } else {
+            artifact_url = Some(target_url.to_string());
+            match state
+                .http
+                .post(target_url)
+                .header(header::CONTENT_TYPE, "application/x-ndjson")
+                .body(payload)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => (true, None),
+                Ok(resp) => (false, Some(format!("HTTP {}", resp.status()))),
+                Err(e) => (false, Some(e.to_string())),
+            }
         }
     };
     let art = json!([{
         "format": "native",
         "scope": "local",
         "gzip": false,
-        "filename": format!("{provider}.ndjson"),
-        "url": if target_url.is_empty() { Value::Null } else { json!(target_url) },
+        "filename": filename,
+        "url": artifact_url,
         "pushedAt": Utc::now().timestamp_millis(),
     }]);
     state.db.blocklist_mark_target_pushed(&id, ok, err, art).await;
@@ -2136,8 +2377,37 @@ async fn torrents_item_not_found() -> Result<Response, ServerError> {
     )))
 }
 
-async fn media_info_job_cancel() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "cancelled": false }))
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaInfoProbesQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+    outcome: Option<String>,
+    path: Option<String>,
+    kind: Option<String>,
+    q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaInfoFilesQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+    kind: Option<String>,
+    origin: Option<String>,
+    nzb: Option<String>,
+    hash: Option<String>,
+    q: Option<String>,
+}
+
+async fn media_info_job_cancel(Path(id): Path<String>) -> Result<impl IntoResponse, ServerError> {
+    if !MEDIA_INFO_PROBER.cancel(&id) {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "probe not found",
+        )));
+    }
+    Ok(ApiResponse::ok(json!({ "cancelled": true })))
 }
 
 async fn torrents_activity() -> impl IntoResponse {
@@ -2148,35 +2418,113 @@ async fn torrents_clear() -> impl IntoResponse {
     ApiResponse::ok(json!({ "removed": 0 }))
 }
 
-async fn media_info_summary() -> impl IntoResponse {
-    ApiResponse::ok(json!({
-        "totals": { "stored": 0, "probed": 0, "failed": 0 },
-        "sharing": { "enabled": false, "stored": { "running": false } },
-    }))
+async fn media_info_summary(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let ffprobe_path = configured_ffprobe_path();
+    let version = ffprobe_version(&ffprobe_path).await;
+    let missing = version.is_none();
+    let probing = configured_probe_enabled();
+    let summary = state
+        .db
+        .media_info_summary(&ffprobe_path, version, missing, probing)
+        .await?;
+    Ok(ApiResponse::ok(summary))
 }
 
 async fn media_info_live() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "active": Value::Null, "queued": [], "concurrency": 0 }))
+    let snap = MEDIA_INFO_PROBER.snapshot(&configured_ffprobe_path(), configured_probe_enabled());
+    ApiResponse::ok(snap)
 }
 
 async fn media_info_live_sse() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let frame = Event::default().data(
-        json!({ "active": Value::Null, "queued": [], "concurrency": 0 }).to_string(),
-    );
-    let ticks = stream::once(async move { Ok(frame) }).chain(stream::pending());
-    Sse::new(ticks).keep_alive(
+    let init = json!(MEDIA_INFO_PROBER.snapshot(
+        &configured_ffprobe_path(),
+        configured_probe_enabled()
+    ))
+    .to_string();
+    let init_stream = stream::once(async move { Ok(Event::default().data(init)) });
+    let rx = MEDIA_INFO_PROBER.subscribe();
+    let updates = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(outcome) => {
+                    let ev = if let Some(oc) = outcome {
+                        Event::default()
+                            .event("finished")
+                            .data(json!({ "outcome": oc }).to_string())
+                    } else {
+                        let snap = json!(MEDIA_INFO_PROBER.snapshot(
+                            &configured_ffprobe_path(),
+                            configured_probe_enabled()
+                        ))
+                        .to_string();
+                        Event::default().data(snap)
+                    };
+                    return Some((Ok(ev), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(init_stream.chain(updates)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("hb"),
     )
 }
 
-async fn media_info_page() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "items": [], "total": 0, "capped": false }))
+async fn media_info_probes(
+    State(state): State<AppState>,
+    Query(q): Query<MediaInfoProbesQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let page = state
+        .db
+        .media_info_list_probes(
+            q.limit.unwrap_or(25),
+            q.offset.unwrap_or(0),
+            q.outcome,
+            q.path,
+            q.kind,
+            q.q,
+        )
+        .await?;
+    Ok(ApiResponse::ok(page))
 }
 
-async fn media_info_share() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "started": false }))
+async fn media_info_files(
+    State(state): State<AppState>,
+    Query(q): Query<MediaInfoFilesQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let rel_filter = q.nzb.or(q.hash);
+    let page = state
+        .db
+        .media_info_list_files(
+            q.limit.unwrap_or(25),
+            q.offset.unwrap_or(0),
+            q.kind,
+            q.origin,
+            rel_filter,
+            q.q,
+        )
+        .await?;
+    Ok(ApiResponse::ok(page))
+}
+
+async fn media_info_run_probe(
+    State(state): State<AppState>,
+    Json(body): Json<ProbeRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let res = MEDIA_INFO_PROBER.probe_url(&state.db, body).await?;
+    Ok(ApiResponse::ok(res))
+}
+
+async fn media_info_share() -> Response {
+    ServerError(ApiError::with_status(
+        ErrorCode::BadRequest,
+        409,
+        "Already sending, or this instance does not share media info",
+    ))
+    .into_response()
 }
 
 async fn fuse_status() -> impl IntoResponse {

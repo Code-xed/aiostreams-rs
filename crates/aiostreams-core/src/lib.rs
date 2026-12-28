@@ -10,6 +10,7 @@ pub mod debrid;
 pub mod engine;
 pub mod error;
 pub mod formatter;
+pub mod media_info;
 pub mod metadata;
 pub mod models;
 pub mod parser;

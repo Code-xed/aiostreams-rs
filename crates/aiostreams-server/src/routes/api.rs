@@ -98,7 +98,9 @@ pub fn router() -> Router<AppState> {
             get(debrid_playback_no_filename),
         )
         .route("/torznab", get(torznab_endpoint))
+        .route("/torznab/api", get(torznab_endpoint))
         .route("/newznab", get(newznab_endpoint))
+        .route("/newznab/api", get(newznab_endpoint))
         .fallback(any(api_not_found))
 }
 

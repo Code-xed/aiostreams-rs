@@ -38,7 +38,7 @@ LABEL org.opencontainers.image.title="AIOStreams-RS" \
       org.opencontainers.image.description="Independent Rust backend reimplementation of AIOStreams v2.39.3 paired with the official React frontend"
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates \
+  && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /app/data /app/frontend/dist
 
