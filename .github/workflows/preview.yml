@@ -1,0 +1,77 @@
+name: Temporary Live Preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      auth:
+        description: "AIOSTREAMS_AUTH user:password pair"
+        required: false
+        default: "Aylin:aiotest123"
+      minutes:
+        description: "How many minutes to keep the preview running (max 12)"
+        required: false
+        default: "10"
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Start Cloudflare Quick Tunnel and AIOStreams-RS container
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /usr/local/bin/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /usr/local/bin/cloudflared
+
+          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 > /tmp/cf.log 2>&1 &
+          CF_PID=$!
+          trap "kill $CF_PID 2>/dev/null || true; docker rm -f aio-preview 2>/dev/null || true" EXIT
+
+          TUNNEL_URL=""
+          for _ in $(seq 1 30); do
+            TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1 || true)"
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "$TUNNEL_URL" ]; then
+            cat /tmp/cf.log
+            exit 1
+          fi
+
+          SECRET_KEY="$(openssl rand -hex 32)"
+          docker pull ghcr.io/code-xed/aiostreams-rs:latest
+          docker run -d --name aio-preview -p 127.0.0.1:3000:3000 \
+            -e PORT=3000 \
+            -e BASE_URL="$TUNNEL_URL" \
+            -e SECRET_KEY="$SECRET_KEY" \
+            -e AIOSTREAMS_AUTH="${{ inputs.auth }}" \
+            -e AIOSTREAMS_AUTH_REQUIRED=true \
+            -e ANALYTICS_ENABLED=true \
+            -e USER_ANALYTICS_ENABLED=true \
+            -e SYSTEM_LIFECYCLE_ENABLED=true \
+            -e DISABLE_SELF_SCRAPING=true \
+            ghcr.io/code-xed/aiostreams-rs:latest
+
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3000/api/v1/health >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:3000/api/v1/health | grep -q '"success":true'
+          echo "PREVIEW_URL=$TUNNEL_URL"
+
+          MINS="${{ inputs.minutes }}"
+          if ! [[ "$MINS" =~ ^[0-9]+$ ]] || [ "$MINS" -gt 12 ]; then MINS=10; fi
+          END_AT=$(( $(date +%s) + MINS * 60 ))
+          while [ "$(date +%s)" -lt "$END_AT" ]; do
+            if ! docker ps --format '{{.Names}}' | grep -q '^aio-preview$'; then
+              echo "Container stopped (e.g. via lifecycle stop)"
+              break
+            fi
+            sleep 10
+          done
