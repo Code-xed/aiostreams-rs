@@ -3,7 +3,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures::stream::{self, Stream};
@@ -217,12 +217,11 @@ async fn stream_logs(
 
     let backfill = LOG_RING.query(&q);
     let mut last_seq = backfill.next_seq;
-    let compiled = LogRingRegexWrapper::compile(&q);
     let rx = LOG_RING.sender.subscribe();
-    let filter_no_since = LogQuery {
+    let prepared = aiostreams_core::telemetry::LogRingBuffer::prepare_filter(LogQuery {
         since: None,
-        ..q.clone()
-    };
+        ..q
+    });
 
     let init_stream = stream::iter(backfill.logs.into_iter().map(|rec| {
         Ok(Event::default()
@@ -235,7 +234,7 @@ async fn stream_logs(
             return None;
         }
         last_seq = rec.seq;
-        if LogRingRegexWrapper::matches(&rec, &filter_no_since, compiled.as_ref()) {
+        if aiostreams_core::telemetry::LogRingBuffer::matches_prepared(&rec, &prepared) {
             Some(
                 Event::default()
                     .id(rec.seq.to_string())
@@ -252,16 +251,6 @@ async fn stream_logs(
             .interval(Duration::from_secs(15))
             .text("hb"),
     )
-}
-
-struct LogRingRegexWrapper;
-impl LogRingRegexWrapper {
-    fn compile(q: &LogQuery) -> Option<regex::Regex> {
-        aiostreams_core::telemetry::LogRingBuffer::compile_regex(q)
-    }
-    fn matches(rec: &LogRecord, q: &LogQuery, rx: Option<&regex::Regex>) -> bool {
-        aiostreams_core::telemetry::LogRingBuffer::matches(rec, q, rx)
-    }
 }
 
 fn async_stream_from_broadcast<F>(
@@ -1806,14 +1795,14 @@ async fn engine_library_stream() -> Sse<impl Stream<Item = Result<Event, Infalli
     )
 }
 
-async fn engine_protect() -> Result<impl IntoResponse, ServerError> {
+async fn engine_protect() -> Result<Response, ServerError> {
     Err(ServerError(ApiError::with_message(
         ErrorCode::NotFound,
         "No such item in the library",
     )))
 }
 
-async fn engine_archive() -> Result<impl IntoResponse, ServerError> {
+async fn engine_archive() -> Result<Response, ServerError> {
     Err(ServerError(ApiError::with_message(
         ErrorCode::NotFound,
         "No such item in the library",

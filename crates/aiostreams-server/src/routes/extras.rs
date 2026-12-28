@@ -1,7 +1,7 @@
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
@@ -14,8 +14,8 @@ use aiostreams_core::config::GLOBAL_CONFIG;
 use aiostreams_core::constants::AIOSTREAMS_VERSION;
 use aiostreams_core::crypto::{decrypt_string, encrypt_string};
 use aiostreams_core::dashboard_store::MAX_PROFILES_PER_OWNER;
-use aiostreams_core::proxy::BuiltinProxy;
-use aiostreams_core::{ApiError, ErrorCode, Permission, UserData};
+use aiostreams_core::proxy::{BuiltinProxy, ProxyStreamInput, StreamProxy};
+use aiostreams_core::{ApiError, ErrorCode, Permission, StreamProxyConfig, UserData};
 
 use crate::auth_middleware::{attach_session, parse_basic_auth, resolve_config_credentials};
 use crate::state::{ApiResponse, AppState, ServerError};
@@ -521,14 +521,25 @@ struct ProxyGenerateBody {
 pub async fn proxy_generate(
     Json(body): Json<ProxyGenerateBody>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let url = BuiltinProxy::generate_url(
-        &GLOBAL_CONFIG.base_url,
-        "public:public",
-        &body.url,
-        body.filename.as_deref(),
-        body.request_headers,
-        body.response_headers,
-    )?;
+    let proxy = BuiltinProxy::new(StreamProxyConfig {
+        enabled: Some(true),
+        id: Some("builtin".to_string()),
+        url: Some(GLOBAL_CONFIG.base_url.clone()),
+        public_url: Some(GLOBAL_CONFIG.base_url.clone()),
+        credentials: Some("public:public".to_string()),
+        public_ip: None,
+        proxied_addons: None,
+        proxied_services: None,
+    })?;
+    let mut urls = proxy
+        .generate_urls(&[ProxyStreamInput {
+            url: body.url,
+            filename: body.filename,
+            request_headers: body.request_headers,
+            response_headers: body.response_headers,
+        }])
+        .await?;
+    let url = urls.pop().unwrap_or_default();
     Ok(Json(json!({ "proxified_url": url })))
 }
 
@@ -542,10 +553,16 @@ pub async fn user_verify(
             "Authorization header (Basic) is required",
         )));
     };
-    let rec = state.db.verify_user(&uuid, &password).await?;
+    state.db.verify_user(&uuid, &password).await?;
+    let created_at = state
+        .db
+        .admin_get_user(&uuid)
+        .await?
+        .and_then(|v| v.get("createdAt").and_then(|c| c.as_str()).map(str::to_string))
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
     Ok(ApiResponse::ok_detail(
         "Credentials verified successfully",
-        Some(json!({ "uuid": uuid, "createdAt": rec.created_at })),
+        Some(json!({ "uuid": uuid, "createdAt": created_at })),
     ))
 }
 
@@ -718,7 +735,7 @@ async fn jellyfin_info() -> impl IntoResponse {
     }))
 }
 
-async fn jellyfin_qc_pending() -> Result<impl IntoResponse, ServerError> {
+async fn jellyfin_qc_pending() -> Result<Response, ServerError> {
     Err(ServerError(ApiError::with_message(
         ErrorCode::NotFound,
         "Jellyfin Quick Connect is not active on this server",
@@ -729,7 +746,7 @@ async fn jellyfin_qc_approve() -> impl IntoResponse {
     ApiResponse::ok(json!({ "approved": false }))
 }
 
-async fn jellyfin_api_key() -> Result<impl IntoResponse, ServerError> {
+async fn jellyfin_api_key() -> Result<Response, ServerError> {
     Err(ServerError(ApiError::with_message(
         ErrorCode::Forbidden,
         "Jellyfin backend is disabled",

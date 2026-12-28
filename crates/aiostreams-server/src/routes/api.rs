@@ -760,7 +760,7 @@ async fn builtin_proxy(
         .next()
         .unwrap_or(&payload.url)
         .to_string();
-    if let Some(ban) = STREAM_TRACKER.is_banned(&auth_user, &target_key) {
+    if let Some(ban) = STREAM_TRACKER.is_banned(&auth_user.username, &target_key) {
         return Err(ServerError(ApiError::with_message(
             ErrorCode::Forbidden,
             ban.reason.unwrap_or_else(|| "Stream access blocked".to_string()),
@@ -812,7 +812,7 @@ async fn builtin_proxy(
     let cancelled = STREAM_TRACKER.start_session(
         session_id.clone(),
         "proxy",
-        &auth_user,
+        &auth_user.username,
         client_ip,
         &target_key,
         if filename.is_empty() {

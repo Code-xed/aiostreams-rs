@@ -171,11 +171,11 @@ fn record_stremio_analytics(
                 .collect()
         })
         .unwrap_or_default();
-    let formatter = user_data
-        .formatter
-        .as_ref()
-        .map(|f| f.id.clone())
-        .unwrap_or_else(|| "gdrive".to_string());
+    let formatter = if user_data.formatter.id.is_empty() {
+        "gdrive".to_string()
+    } else {
+        user_data.formatter.id.clone()
+    };
     let db = state.db.clone();
     let uid = uuid.map(str::to_string);
     let res_s = resource.to_string();

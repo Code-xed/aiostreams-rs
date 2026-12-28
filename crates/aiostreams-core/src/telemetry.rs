@@ -42,6 +42,11 @@ pub struct LogQuery {
     pub descending: bool,
 }
 
+pub struct CompiledLogFilter {
+    pub query: LogQuery,
+    rx: Option<regex::Regex>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogQueryResult {
@@ -167,6 +172,15 @@ impl LogRingBuffer {
                 .build()
                 .ok()
         })
+    }
+
+    pub fn prepare_filter(query: LogQuery) -> CompiledLogFilter {
+        let rx = Self::compile_regex(&query);
+        CompiledLogFilter { query, rx }
+    }
+
+    pub fn matches_prepared(rec: &LogRecord, filter: &CompiledLogFilter) -> bool {
+        Self::matches(rec, &filter.query, filter.rx.as_ref())
     }
 
     pub fn query(&self, q: &LogQuery) -> LogQueryResult {
