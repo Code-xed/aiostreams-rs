@@ -12,6 +12,10 @@ on:
         required: false
         default: "10"
 
+permissions:
+  contents: read
+  statuses: write
+
 jobs:
   preview:
     runs-on: ubuntu-latest
@@ -66,6 +70,11 @@ jobs:
           curl -fsS http://127.0.0.1:3000/api/v1/health | grep -q '"success":true'
           echo "::notice title=Preview URL::$TUNNEL_URL"
           echo "PREVIEW_URL=$TUNNEL_URL" >> "$GITHUB_STEP_SUMMARY"
+          GH_TOKEN="${{ github.token }}" gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+            -f state="success" \
+            -f target_url="$TUNNEL_URL" \
+            -f description="Live AIOStreams-RS preview" \
+            -f context="live-preview" >/dev/null
 
       - name: Keep preview alive
         run: |
