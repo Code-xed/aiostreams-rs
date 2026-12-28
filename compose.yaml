@@ -1,8 +1,6 @@
 services:
   aiostreams-rs:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/code-xed/aiostreams-rs:latest
     container_name: aiostreams-rs
     restart: unless-stopped
     ports:
