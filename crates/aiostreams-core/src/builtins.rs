@@ -221,6 +221,11 @@ pub async fn fetch_builtin_streams(
         "eztv" => search_eztv(http, parsed_id.as_ref(), &queries).await,
         "the-pirate-bay" => search_the_pirate_bay(http, &queries, media_type).await,
         "torrent-galaxy" => search_torrent_galaxy(http, &queries).await,
+        "therarbg" => search_therarbg(http, &queries).await,
+        "torbox-search" => search_torbox_builtin(http, cfg, parsed_id.as_ref(), &queries).await,
+        "tsukihime" => search_tsukihime(http, &queries).await,
+        "xtream" => search_xtream(http, cfg, &queries).await,
+        "m3u" | "livetv" => search_m3u(http, cfg, &queries).await,
         "prowlarr" => search_prowlarr(http, cfg, &queries, parsed_id.as_ref(), media_type).await,
         "torznab" => search_torznab(http, cfg, &queries, parsed_id.as_ref(), media_type).await,
         "newznab" => search_newznab(http, cfg, &queries, parsed_id.as_ref(), media_type).await,
@@ -1167,7 +1172,7 @@ pub async fn search_library(
                         indexer: format!("Library ({})", auth.id),
                         ..Default::default()
                     });
-                } else if let Some(hash) = item.info_hash {
+            } else if let Some(hash) = item.info_hash {
                     out.push(ScrapedItem {
                         title: item.name,
                         info_hash: Some(hash),
@@ -1175,6 +1180,193 @@ pub async fn search_library(
                         indexer: format!("Library ({})", auth.id),
                         ..Default::default()
                     });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub async fn search_therarbg(http: &reqwest::Client, queries: &[String]) -> Vec<ScrapedItem> {
+    let Some(query) = queries.first() else {
+        return Vec::new();
+    };
+    let url = format!("https://therarbg.to/get-posts/keywords:{}/?format=json", encode(query));
+    let Ok(resp) = http.get(&url).timeout(std::time::Duration::from_secs(10)).send().await else {
+        return Vec::new();
+    };
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    body.get("results")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let title = item.get("n").or_else(|| item.get("name")).and_then(|v| v.as_str())?;
+            let hash = item.get("h").or_else(|| item.get("info_hash")).and_then(|v| v.as_str())?;
+            Some(ScrapedItem {
+                title: title.to_string(),
+                info_hash: Some(hash.to_lowercase()),
+                seeders: item.get("se").and_then(|v| v.as_u64()).map(|n| n as u32),
+                size: item.get("s").and_then(|v| v.as_u64()),
+                indexer: "TheRARBG".to_string(),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+pub async fn search_torbox_builtin(
+    http: &reqwest::Client,
+    cfg: &BuiltinAddonConfig,
+    parsed_id: Option<&ParsedId>,
+    queries: &[String],
+) -> Vec<ScrapedItem> {
+    let api_key = cfg
+        .api_key
+        .as_deref()
+        .or_else(|| {
+            cfg.services
+                .iter()
+                .find(|s| s.id == "torbox")
+                .and_then(|s| s.credentials.get("apiKey").and_then(|v| v.as_str()))
+        });
+    let id_part = parsed_id
+        .and_then(|p| p.imdb_id.as_deref())
+        .map(|i| format!("imdb:{i}"))
+        .unwrap_or_else(|| queries.first().cloned().unwrap_or_default());
+    if id_part.is_empty() {
+        return Vec::new();
+    }
+    let url = format!("https://search-api.torbox.app/torrents/{}", encode(&id_part));
+    let mut req = http.get(&url).timeout(std::time::Duration::from_secs(10));
+    if let Some(k) = api_key {
+        req = req.bearer_auth(k);
+    }
+    let Ok(resp) = req.send().await else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    val.pointer("/data/torrents")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let title = t.get("raw_title").or_else(|| t.get("title")).and_then(|v| v.as_str())?;
+            let hash = t.get("hash").and_then(|v| v.as_str())?;
+            Some(ScrapedItem {
+                title: title.to_string(),
+                info_hash: Some(hash.to_lowercase()),
+                seeders: t.get("last_known_seeders").and_then(|v| v.as_u64()).map(|n| n as u32),
+                size: t.get("size").and_then(|v| v.as_u64()),
+                indexer: "TorBox Search".to_string(),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+pub async fn search_tsukihime(http: &reqwest::Client, queries: &[String]) -> Vec<ScrapedItem> {
+    let Some(query) = queries.first() else {
+        return Vec::new();
+    };
+    let url = format!("https://feed.animetosho.org/json?q={}", encode(query));
+    let Ok(resp) = http.get(&url).timeout(std::time::Duration::from_secs(10)).send().await else {
+        return Vec::new();
+    };
+    let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|item| {
+            let title = item.get("title").and_then(|v| v.as_str())?;
+            let hash = item.get("info_hash").and_then(|v| v.as_str())?;
+            Some(ScrapedItem {
+                title: title.to_string(),
+                info_hash: Some(hash.to_lowercase()),
+                seeders: item.get("seeders").and_then(|v| v.as_u64()).map(|n| n as u32),
+                size: item.get("total_size").and_then(|v| v.as_u64()),
+                indexer: "Tsukihime".to_string(),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+pub async fn search_xtream(
+    http: &reqwest::Client,
+    cfg: &BuiltinAddonConfig,
+    queries: &[String],
+) -> Vec<ScrapedItem> {
+    let Some(base) = cfg.url.as_deref().map(|u| u.trim_end_matches('/')) else {
+        return Vec::new();
+    };
+    let (Some(u), Some(p)) = (cfg.username.as_deref(), cfg.password.as_deref()) else {
+        return Vec::new();
+    };
+    let api_url = format!("{base}/player_api.php?username={}&password={}&action=get_live_streams", encode(u), encode(p));
+    let Ok(resp) = http.get(&api_url).timeout(std::time::Duration::from_secs(10)).send().await else {
+        return Vec::new();
+    };
+    let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await else {
+        return Vec::new();
+    };
+    let needle = queries.first().map(|s| s.to_lowercase()).unwrap_or_default();
+    arr.into_iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(|v| v.as_str())?;
+            if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
+                return None;
+            }
+            let sid = item.get("stream_id").and_then(|v| v.as_u64())?;
+            Some(ScrapedItem {
+                title: name.to_string(),
+                direct_url: Some(format!("{base}/{}/{}/{sid}.ts", encode(u), encode(p))),
+                indexer: "Xtream".to_string(),
+                ..Default::default()
+            })
+        })
+        .take(25)
+        .collect()
+}
+
+pub async fn search_m3u(
+    http: &reqwest::Client,
+    cfg: &BuiltinAddonConfig,
+    queries: &[String],
+) -> Vec<ScrapedItem> {
+    let Some(url) = cfg.url.as_deref() else {
+        return Vec::new();
+    };
+    let Ok(resp) = http.get(url).timeout(std::time::Duration::from_secs(10)).send().await else {
+        return Vec::new();
+    };
+    let Ok(text) = resp.text().await else {
+        return Vec::new();
+    };
+    let needle = queries.first().map(|s| s.to_lowercase()).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut pending_title: Option<String> = None;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            pending_title = rest.split(',').nth(1).map(|s| s.trim().to_string());
+        } else if !line.starts_with('#') {
+            let title = pending_title.take().unwrap_or_else(|| "Channel".to_string());
+            if needle.is_empty() || title.to_lowercase().contains(&needle) {
+                out.push(ScrapedItem {
+                    title,
+                    direct_url: Some(line.to_string()),
+                    indexer: "M3U".to_string(),
+                    ..Default::default()
+                });
+                if out.len() >= 25 {
+                    break;
                 }
             }
         }

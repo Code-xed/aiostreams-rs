@@ -1,0 +1,2001 @@
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Json, Router};
+use chrono::Utc;
+use futures::stream::{self, Stream};
+use futures::StreamExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
+
+use aiostreams_core::config::GLOBAL_CONFIG;
+use aiostreams_core::crypto::generate_uuid;
+use aiostreams_core::telemetry::{
+    LogQuery, LogRecord, StreamBanRecord, LOG_RING, STREAM_TRACKER, SYSTEM_METRICS, TASK_MANAGER,
+};
+use aiostreams_core::{ApiError, ErrorCode, Permission};
+
+use crate::auth_middleware::require_permission_api;
+use crate::state::{ApiResponse, AppState, ServerError};
+
+static LAST_CACHE_SCAN_MS: AtomicI64 = AtomicI64::new(0);
+
+async fn require_admin_mw(req: Request, next: Next) -> Response {
+    match require_permission_api(req.headers(), Permission::Admin) {
+        Ok(_) => next.run(req).await,
+        Err(err) => err.into_response(),
+    }
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        // Logs
+        .route("/logs", get(get_logs))
+        .route("/logs/stream", get(stream_logs))
+        .route("/logs/export", get(export_logs))
+        .route("/logs/clear", post(clear_logs))
+        // Analytics
+        .route("/analytics/overview", get(analytics_overview))
+        .route("/analytics/users", get(analytics_users))
+        .route("/analytics/users/{uuid_hash}", get(analytics_user_activity))
+        .route("/analytics/requests", get(analytics_requests))
+        .route("/analytics/addons", get(analytics_addons))
+        .route("/analytics/features", get(analytics_features))
+        // System & lifecycle
+        .route("/system", get(get_system))
+        .route("/system/stream", get(stream_system))
+        .route("/system/stop", post(system_stop))
+        // Users browser
+        .route("/users", get(list_users).delete(bulk_delete_users))
+        .route("/users/{uuid}", get(get_user).delete(delete_user))
+        // Tasks
+        .route("/tasks", get(list_tasks))
+        .route("/tasks/{id}/run", post(run_task))
+        // Cache
+        .route("/cache", get(describe_cache))
+        .route("/cache/scan", post(scan_cache))
+        .route("/cache/clear", post(clear_cache))
+        // Settings
+        .route("/settings", get(get_settings).patch(patch_settings))
+        .route("/settings/reset", post(reset_settings))
+        .route("/settings/import/env", post(import_env_settings))
+        .route("/settings/import/json", post(import_json_settings))
+        .route("/settings/export", get(export_settings))
+        // Streams
+        .route("/streams/live", get(streams_live))
+        .route("/streams/live/stream", get(streams_live_sse))
+        .route(
+            "/streams/history",
+            get(streams_history).delete(delete_streams_history),
+        )
+        .route("/streams/bandwidth", get(streams_bandwidth))
+        .route("/streams/sessions/{id}", delete(stop_stream_session))
+        .route("/streams/users/{username}/kill", post(kill_user_streams))
+        .route("/streams/bans", get(list_bans).post(create_ban))
+        .route("/streams/bans/{id}", delete(lift_ban))
+        // Reports
+        .route("/reports", get(list_reports).delete(delete_reports))
+        .route(
+            "/reports/{code}",
+            get(get_report).delete(delete_single_report),
+        )
+        // Blocklist
+        .route("/blocklist", get(blocklist_snapshot))
+        .route("/blocklist/settings", patch(blocklist_patch_settings))
+        .route(
+            "/blocklist/entries",
+            get(blocklist_entries).delete(blocklist_delete_entries),
+        )
+        .route("/blocklist/sources/remote", post(blocklist_add_remote))
+        .route("/blocklist/sources", patch(blocklist_patch_source))
+        .route("/blocklist/sources/remove", post(blocklist_remove_source))
+        .route("/blocklist/sources/clear", post(blocklist_clear_source))
+        .route("/blocklist/sources/refresh", post(blocklist_refresh_sources))
+        .route("/blocklist/targets", post(blocklist_noop_ok))
+        .route(
+            "/blocklist/targets/{id}",
+            patch(blocklist_noop_ok).delete(blocklist_noop_ok),
+        )
+        .route("/blocklist/targets/{id}/publish", post(blocklist_noop_ok))
+        .route("/blocklist/export", get(blocklist_export))
+        .route("/blocklist/mark", post(blocklist_mark))
+        .route("/blocklist/unmark", post(blocklist_unmark))
+        .route(
+            "/blocklist/overrides",
+            get(blocklist_overrides).delete(blocklist_delete_override),
+        )
+        // Arr (Sonarr / Radarr)
+        .route(
+            "/arr/instances",
+            get(arr_get_instances).put(arr_put_instances),
+        )
+        .route("/arr/instances/test", post(arr_test_instance))
+        .route(
+            "/arr/queue-rules",
+            get(arr_get_queue_rules).put(arr_put_queue_rules),
+        )
+        .route("/arr/repairs/run", post(arr_run_repairs))
+        // Engine, Usenet, Torrents, Media-Info, Shares
+        .route("/engine/status", get(engine_status))
+        .route("/engine/library", get(engine_library))
+        .route("/engine/library/stream", get(engine_library_stream))
+        .route("/engine/library/{kind}/{id}/protect", post(engine_protect))
+        .route("/engine/library/{kind}/{id}/archive", get(engine_archive))
+        .route("/usenet/stats", get(usenet_stats))
+        .route("/usenet/stats/reset", post(usenet_reset))
+        .route("/usenet/live", get(usenet_live))
+        .route("/usenet/live/stream", get(usenet_live_sse))
+        .route(
+            "/usenet/providers",
+            get(usenet_get_providers).put(usenet_put_providers),
+        )
+        .route("/usenet/providers/test", post(usenet_test_provider))
+        .route("/torrents", get(torrents_overview).delete(torrents_clear))
+        .route("/torrents/live", get(torrents_overview))
+        .route("/torrents/activity", get(torrents_activity))
+        .route("/media-info", get(media_info_summary))
+        .route("/media-info/live", get(media_info_live))
+        .route("/media-info/live/stream", get(media_info_live_sse))
+        .route("/media-info/probes", get(media_info_page))
+        .route("/media-info/files", get(media_info_page))
+        .route("/media-info/share-stored", post(media_info_share))
+        .route("/shares/fuse/status", get(fuse_status))
+        .route("/shares/fuse/mount", post(fuse_status))
+        .route("/shares/fuse/unmount", post(fuse_status))
+        .layer(middleware::from_fn(require_admin_mw))
+}
+
+// ============================================================================
+// Logs
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct LogsQueryParams {
+    q: Option<String>,
+    regex: Option<String>,
+    level: Option<String>,
+    module: Option<String>,
+    since: Option<u64>,
+    until: Option<u64>,
+    limit: Option<usize>,
+    order: Option<String>,
+    format: Option<String>,
+}
+
+fn parse_csv_opt(raw: Option<String>) -> Option<Vec<String>> {
+    raw.map(|s| {
+        s.split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+    })
+    .filter(|v| !v.is_empty())
+}
+
+fn to_log_query(p: &LogsQueryParams, default_desc: bool) -> LogQuery {
+    LogQuery {
+        q: p.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        regex: p.regex.as_deref() == Some("true"),
+        levels: parse_csv_opt(p.level.clone()),
+        modules: parse_csv_opt(p.module.clone()),
+        since: p.since,
+        until: p.until,
+        limit: p.limit,
+        descending: match p.order.as_deref() {
+            Some("asc") => false,
+            Some("desc") => true,
+            _ => default_desc,
+        },
+    }
+}
+
+async fn get_logs(Query(params): Query<LogsQueryParams>) -> impl IntoResponse {
+    let q = to_log_query(&params, true);
+    let res = LOG_RING.query(&q);
+    ApiResponse::ok(res)
+}
+
+async fn stream_logs(
+    headers: HeaderMap,
+    Query(params): Query<LogsQueryParams>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let mut q = to_log_query(&params, false);
+    if let Some(last_id) = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        q.since = Some(last_id);
+    }
+
+    let backfill = LOG_RING.query(&q);
+    let mut last_seq = backfill.next_seq;
+    let compiled = LogRingRegexWrapper::compile(&q);
+    let rx = LOG_RING.sender.subscribe();
+    let filter_no_since = LogQuery {
+        since: None,
+        ..q.clone()
+    };
+
+    let init_stream = stream::iter(backfill.logs.into_iter().map(|rec| {
+        Ok(Event::default()
+            .id(rec.seq.to_string())
+            .data(rec.line))
+    }));
+
+    let live_stream = async_stream_from_broadcast(rx, move |rec| {
+        if rec.seq <= last_seq {
+            return None;
+        }
+        last_seq = rec.seq;
+        if LogRingRegexWrapper::matches(&rec, &filter_no_since, compiled.as_ref()) {
+            Some(
+                Event::default()
+                    .id(rec.seq.to_string())
+                    .data(rec.line),
+            )
+        } else {
+            None
+        }
+    });
+
+    let combined = init_stream.chain(live_stream);
+    Sse::new(combined).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("hb"),
+    )
+}
+
+struct LogRingRegexWrapper;
+impl LogRingRegexWrapper {
+    fn compile(q: &LogQuery) -> Option<regex::Regex> {
+        aiostreams_core::telemetry::LogRingBuffer::compile_regex(q)
+    }
+    fn matches(rec: &LogRecord, q: &LogQuery, rx: Option<&regex::Regex>) -> bool {
+        aiostreams_core::telemetry::LogRingBuffer::matches(rec, q, rx)
+    }
+}
+
+fn async_stream_from_broadcast<F>(
+    rx: tokio::sync::broadcast::Receiver<LogRecord>,
+    mapper: F,
+) -> impl Stream<Item = Result<Event, Infallible>>
+where
+    F: FnMut(LogRecord) -> Option<Event> + Send + 'static,
+{
+    stream::unfold((rx, mapper), |(mut rx, mut mapper)| async move {
+        loop {
+            match rx.recv().await {
+                Ok(rec) => {
+                    if let Some(ev) = mapper(rec) {
+                        return Some((Ok(ev), (rx, mapper)));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    })
+}
+
+async fn export_logs(Query(params): Query<LogsQueryParams>) -> Response {
+    let q = to_log_query(&params, false);
+    let res = LOG_RING.query(&q);
+    let is_json = params.format.as_deref() == Some("json");
+    let stamp = Utc::now().format("%Y-%m-%dT%H-%M-%SZ");
+    let ext = if is_json { "json" } else { "log" };
+    let ct = if is_json {
+        "application/x-ndjson"
+    } else {
+        "text/plain; charset=utf-8"
+    };
+    let body = res
+        .logs
+        .into_iter()
+        .map(|r| r.line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, ct.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"aiostreams-{stamp}.{ext}\""),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfirmBody {
+    confirm: Option<Value>,
+}
+
+async fn clear_logs(Json(body): Json<ConfirmBody>) -> Result<impl IntoResponse, ServerError> {
+    if body.confirm != Some(Value::Bool(true)) {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "Clearing logs is destructive and requires confirmation.",
+        )));
+    }
+    LOG_RING.clear();
+    tracing::warn!("Log ring buffer cleared from dashboard");
+    Ok(ApiResponse::ok(json!({ "cleared": true })))
+}
+
+// ============================================================================
+// System Metrics & Lifecycle
+// ============================================================================
+
+async fn get_system() -> impl IntoResponse {
+    let mut val = serde_json::to_value(SYSTEM_METRICS.snapshot()).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "history".to_string(),
+            serde_json::to_value(SYSTEM_METRICS.history()).unwrap_or_else(|_| json!([])),
+        );
+        obj.insert(
+            "lifecycleEnabled".to_string(),
+            json!(GLOBAL_CONFIG.system_lifecycle_enabled),
+        );
+    }
+    ApiResponse::ok(val)
+}
+
+async fn stream_system() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let initial = Event::default().data(
+        serde_json::to_string(&SYSTEM_METRICS.snapshot()).unwrap_or_else(|_| "{}".to_string()),
+    );
+    let interval = tokio::time::interval(Duration::from_secs(5));
+    let ticks = stream::unfold(interval, |mut iv| async move {
+        iv.tick().await;
+        let payload =
+            serde_json::to_string(&SYSTEM_METRICS.snapshot()).unwrap_or_else(|_| "{}".to_string());
+        Some((Ok(Event::default().data(payload)), iv))
+    });
+    use futures::StreamExt;
+    let combined = stream::once(async move { Ok(initial) }).chain(ticks);
+    Sse::new(combined).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("hb"),
+    )
+}
+
+async fn system_stop(Json(body): Json<ConfirmBody>) -> Result<impl IntoResponse, ServerError> {
+    if !GLOBAL_CONFIG.system_lifecycle_enabled {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::Forbidden,
+            "System lifecycle is disabled. Set SYSTEM_LIFECYCLE_ENABLED=true to allow this.",
+        )));
+    }
+    if body.confirm.as_ref().and_then(|v| v.as_str()) != Some("STOP") {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "Type STOP to confirm.",
+        )));
+    }
+    tracing::warn!("Lifecycle stop requested from dashboard");
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        std::process::exit(0);
+    });
+    Ok(ApiResponse::ok(json!({ "action": "stop", "accepted": true })))
+}
+
+// ============================================================================
+// Analytics
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct RangeQuery {
+    range: Option<String>,
+}
+
+fn norm_range(r: Option<&str>) -> &str {
+    match r {
+        Some("24h" | "7d" | "30d" | "all") => r.unwrap(),
+        _ => "7d",
+    }
+}
+
+async fn analytics_overview(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    Ok(ApiResponse::ok(state.db.analytics_overview().await?))
+}
+
+async fn analytics_users(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    Ok(ApiResponse::ok(
+        state.db.analytics_users(norm_range(q.range.as_deref())).await?,
+    ))
+}
+
+async fn analytics_user_activity(
+    State(state): State<AppState>,
+    Path(uuid_hash): Path<String>,
+    Query(q): Query<RangeQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    Ok(ApiResponse::ok(
+        state
+            .db
+            .analytics_user_activity(&uuid_hash, norm_range(q.range.as_deref()))
+            .await?,
+    ))
+}
+
+async fn analytics_requests(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    Ok(ApiResponse::ok(
+        state
+            .db
+            .analytics_requests(norm_range(q.range.as_deref()))
+            .await?,
+    ))
+}
+
+async fn analytics_addons(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    Ok(ApiResponse::ok(
+        state
+            .db
+            .analytics_addons(norm_range(q.range.as_deref()))
+            .await?,
+    ))
+}
+
+async fn analytics_features(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    Ok(ApiResponse::ok(
+        state
+            .db
+            .analytics_features(norm_range(q.range.as_deref()))
+            .await?,
+    ))
+}
+
+// ============================================================================
+// Admin Users Browser
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct UsersListQuery {
+    page: Option<usize>,
+    limit: Option<usize>,
+    q: Option<String>,
+    sort: Option<String>,
+    dir: Option<String>,
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    Query(q): Query<UsersListQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let data = state
+        .db
+        .admin_list_users(
+            q.page.unwrap_or(1),
+            q.limit.unwrap_or(25),
+            q.q.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            q.sort.as_deref().unwrap_or("created_at"),
+            q.dir.as_deref().unwrap_or("desc"),
+        )
+        .await?;
+    Ok(ApiResponse::ok(data))
+}
+
+async fn get_user(
+    State(state): State<AppState>,
+    Path(uuid): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let Some(data) = state.db.admin_get_user(&uuid).await? else {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "User not found",
+        )));
+    };
+    Ok(ApiResponse::ok(data))
+}
+
+async fn delete_user(
+    State(state): State<AppState>,
+    Path(uuid): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    if !state.db.admin_delete_user(&uuid).await? {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "User not found",
+        )));
+    }
+    tracing::warn!(uuid = %uuid, "User config deleted from dashboard");
+    Ok(ApiResponse::ok(json!({ "deleted": true })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkDeleteUsersBody {
+    uuids: Option<Vec<String>>,
+    all_matching: Option<bool>,
+    q: Option<String>,
+}
+
+async fn bulk_delete_users(
+    State(state): State<AppState>,
+    Json(body): Json<BulkDeleteUsersBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let all_matching = body.all_matching == Some(true);
+    let uuids = body.uuids.unwrap_or_default();
+    if !all_matching && uuids.is_empty() {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "Either uuids[] or allMatching=true must be supplied",
+        )));
+    }
+    let deleted = state
+        .db
+        .admin_bulk_delete_users(
+            uuids,
+            all_matching,
+            body.q.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        )
+        .await?;
+    Ok(ApiResponse::ok(json!({ "deleted": deleted })))
+}
+
+// ============================================================================
+// Tasks & Maintenance Execution
+// ============================================================================
+
+async fn list_tasks() -> impl IntoResponse {
+    ApiResponse::ok(json!({
+        "tasks": TASK_MANAGER.list(),
+        "instanceId": TASK_MANAGER.instance_id,
+    }))
+}
+
+pub async fn execute_task(state: &AppState, id: &str) -> Result<(bool, String, u64), ServerError> {
+    match TASK_MANAGER.try_start(id) {
+        Ok(false) => {
+            return Err(ServerError(ApiError::with_message(
+                ErrorCode::NotFound,
+                "Unknown task",
+            )))
+        }
+        Err(msg) => {
+            return Err(ServerError(ApiError::with_message(
+                ErrorCode::BadRequest,
+                msg,
+            )))
+        }
+        Ok(true) => {}
+    }
+
+    let started = Instant::now();
+    let res: Result<String, ApiError> = match id {
+        "clear-expired-cache" => state
+            .db
+            .clear_expired_sql_cache()
+            .await
+            .map(|n| format!("Removed {n} expired cache entries")),
+        "clear-all-cache" => state
+            .db
+            .clear_sql_cache(None)
+            .await
+            .map(|n| format!("Cleared {n} SQLite cache entries")),
+        "prune-analytics" => state
+            .db
+            .prune_analytics_older_than(30)
+            .await
+            .map(|n| format!("Pruned {n} old analytics rows")),
+        "vacuum-sqlite" => state
+            .db
+            .optimize_sqlite()
+            .await
+            .map(|_| "SQLite WAL checkpoint & optimize completed".to_string()),
+        "prune-stale-sessions" => state
+            .db
+            .prune_expired_config_sessions()
+            .await
+            .map(|n| format!("Removed {n} expired config sessions")),
+        "refresh-blocklists" => refresh_all_blocklist_sources(state)
+            .await
+            .map(|(ok_cnt, err_cnt)| format!("Refreshed {ok_cnt} source(s), {err_cnt} failed")),
+        _ => Ok("Done".to_string()),
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match res {
+        Ok(msg) => {
+            TASK_MANAGER.finish(id, true, duration_ms, None);
+            Ok((true, msg, duration_ms))
+        }
+        Err(err) => {
+            TASK_MANAGER.finish(id, false, duration_ms, Some(err.message.clone()));
+            Ok((false, err.message, duration_ms))
+        }
+    }
+}
+
+async fn run_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<ConfirmBody>>,
+) -> Result<impl IntoResponse, ServerError> {
+    let Some(task) = TASK_MANAGER.get(&id) else {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "Unknown task",
+        )));
+    };
+    if task.destructive
+        && body.as_ref().and_then(|b| b.confirm.as_ref()) != Some(&Value::Bool(true))
+    {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "This task is destructive and requires confirmation.",
+        )));
+    }
+    let (ok, message, duration_ms) = execute_task(&state, &id).await?;
+    Ok(ApiResponse::ok(json!({
+        "ok": ok,
+        "durationMs": duration_ms,
+        "message": message,
+    })))
+}
+
+// ============================================================================
+// Cache Describe / Scan / Clear
+// ============================================================================
+
+async fn describe_cache(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let (items, expired, est_bytes) = state.db.cache_stats().await?;
+    let instances = vec![json!({
+        "name": "sqlite",
+        "backend": "sql",
+        "maxSize": GLOBAL_CONFIG.max_cache_size,
+        "items": items,
+        "estBytes": est_bytes,
+        "expired": expired,
+    })];
+    Ok(ApiResponse::ok(json!({
+        "instances": instances,
+        "totals": {
+            "instances": 1,
+            "items": items,
+            "estBytes": est_bytes,
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CachePrefixBody {
+    prefix: Option<String>,
+    confirm: Option<bool>,
+}
+
+async fn scan_cache(
+    State(state): State<AppState>,
+    Json(body): Json<CachePrefixBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let Some(prefix) = body.prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "prefix is required",
+        )));
+    };
+    let now = Utc::now().timestamp_millis();
+    let prev = LAST_CACHE_SCAN_MS.load(Ordering::Relaxed);
+    if now - prev < 5000 {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::RateLimitExceeded,
+            "Scans are rate-limited. Try again shortly.",
+        )));
+    }
+    LAST_CACHE_SCAN_MS.store(now, Ordering::Relaxed);
+    let count = state.db.scan_sql_cache_prefix(prefix).await?;
+    Ok(ApiResponse::ok(json!({ "count": count, "capped": false })))
+}
+
+async fn clear_cache(
+    State(state): State<AppState>,
+    Json(body): Json<CachePrefixBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    if body.confirm != Some(true) {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "Clearing cache is destructive and requires confirmation.",
+        )));
+    }
+    if let Some(prefix) = body.prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        state.db.clear_sql_cache(Some(prefix.to_string())).await?;
+        Ok(ApiResponse::ok(json!({ "cleared": prefix })))
+    } else {
+        let (ok, msg, duration_ms) = execute_task(&state, "clear-all-cache").await?;
+        Ok(ApiResponse::ok(json!({
+            "ok": ok,
+            "message": msg,
+            "durationMs": duration_ms,
+        })))
+    }
+}
+
+// ============================================================================
+// Runtime Settings Schema Editor
+// ============================================================================
+
+struct SettingDef {
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    env: &'static str,
+    value_type: &'static str,
+    ui_kind: &'static str,
+    secret: bool,
+    requires_restart: bool,
+    default_val: Value,
+    current_val: Value,
+}
+
+fn runtime_setting_defs() -> Vec<SettingDef> {
+    let c = &*GLOBAL_CONFIG;
+    vec![
+        SettingDef {
+            key: "bootstrap.baseUrl",
+            label: "Base URL",
+            description: "Public base URL used for generated Stremio URLs and redirects.",
+            env: "BASE_URL",
+            value_type: "string",
+            ui_kind: "string",
+            secret: false,
+            requires_restart: true,
+            default_val: json!("http://localhost:3000"),
+            current_val: json!(c.base_url),
+        },
+        SettingDef {
+            key: "branding.addonName",
+            label: "Addon Name",
+            description: "Display name for the addon manifest and web UI.",
+            env: "ADDON_NAME",
+            value_type: "string",
+            ui_kind: "string",
+            secret: false,
+            requires_restart: true,
+            default_val: json!("AIOStreams-RS"),
+            current_val: json!(c.addon_name),
+        },
+        SettingDef {
+            key: "branding.addonDescription",
+            label: "Addon Description",
+            description: "Description shown inside Stremio and the configuration UI.",
+            env: "ADDON_DESCRIPTION",
+            value_type: "string",
+            ui_kind: "string",
+            secret: false,
+            requires_restart: true,
+            default_val: json!("One addon for all your sources"),
+            current_val: json!(c.addon_description),
+        },
+        SettingDef {
+            key: "branding.alternateDesign",
+            label: "Alternate Design",
+            description: "Use alternate logo artwork.",
+            env: "ALTERNATE_DESIGN",
+            value_type: "boolean",
+            ui_kind: "boolean",
+            secret: false,
+            requires_restart: true,
+            default_val: json!(false),
+            current_val: json!(c.alternate_design),
+        },
+        SettingDef {
+            key: "analytics.enabled",
+            label: "Instance Analytics",
+            description: "Collect request, addon, and anonymized feature analytics in SQLite.",
+            env: "ANALYTICS_ENABLED",
+            value_type: "boolean",
+            ui_kind: "boolean",
+            secret: false,
+            requires_restart: false,
+            default_val: json!(true),
+            current_val: json!(c.analytics_enabled),
+        },
+        SettingDef {
+            key: "analytics.userAnalyticsEnabled",
+            label: "Per-User Stats Tab",
+            description: "Allow users to view their own per-addon breakdown on /stremio/configure.",
+            env: "USER_ANALYTICS_ENABLED",
+            value_type: "boolean",
+            ui_kind: "boolean",
+            secret: false,
+            requires_restart: false,
+            default_val: json!(true),
+            current_val: json!(c.user_analytics_enabled),
+        },
+        SettingDef {
+            key: "api.enableSearchApi",
+            label: "Search API",
+            description: "Enable /api/v1/search endpoint.",
+            env: "ENABLE_SEARCH_API",
+            value_type: "boolean",
+            ui_kind: "boolean",
+            secret: false,
+            requires_restart: false,
+            default_val: json!(true),
+            current_val: json!(c.enable_search_api),
+        },
+        SettingDef {
+            key: "api.enableNabApi",
+            label: "Torznab & Newznab API",
+            description: "Enable /api/v1/torznab and /api/v1/newznab endpoints.",
+            env: "ENABLE_NAB_API",
+            value_type: "boolean",
+            ui_kind: "boolean",
+            secret: false,
+            requires_restart: false,
+            default_val: json!(true),
+            current_val: json!(c.enable_nab_api),
+        },
+        SettingDef {
+            key: "cache.streamTtl",
+            label: "Stream Cache TTL (s)",
+            description: "Seconds to cache stream query results.",
+            env: "STREAM_CACHE_TTL",
+            value_type: "number",
+            ui_kind: "number",
+            secret: false,
+            requires_restart: true,
+            default_val: json!(300),
+            current_val: json!(c.stream_cache_ttl_secs),
+        },
+        SettingDef {
+            key: "metadata.tmdbApiKey",
+            label: "TMDB API Key",
+            description: "TMDB API key for metadata & poster lookups.",
+            env: "TMDB_API_KEY",
+            value_type: "string",
+            ui_kind: "string",
+            secret: true,
+            requires_restart: true,
+            default_val: json!(""),
+            current_val: json!(c.tmdb_api_key.clone().unwrap_or_default()),
+        },
+        SettingDef {
+            key: "metadata.tvdbApiKey",
+            label: "TVDB API Key",
+            description: "TVDB API key for anime/series metadata lookups.",
+            env: "TVDB_API_KEY",
+            value_type: "string",
+            ui_kind: "string",
+            secret: true,
+            requires_restart: true,
+            default_val: json!(""),
+            current_val: json!(c.tvdb_api_key.clone().unwrap_or_default()),
+        },
+    ]
+}
+
+async fn get_settings(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let db_map = state.db.load_runtime_settings_map().await?;
+    let keys: Vec<Value> = runtime_setting_defs()
+        .into_iter()
+        .map(|d| {
+            let env_set = std::env::var(d.env)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+            let db_val = db_map.get(d.key).cloned();
+            let source = if env_set {
+                "environment"
+            } else if db_val.is_some() {
+                "database"
+            } else {
+                "default"
+            };
+            let effective = if env_set {
+                d.current_val
+            } else {
+                db_val.unwrap_or(d.current_val)
+            };
+            let secret_set = d.secret && source != "default" && effective != json!("");
+            json!({
+                "key": d.key,
+                "label": d.label,
+                "description": d.description,
+                "env": d.env,
+                "requiresRestart": d.requires_restart,
+                "secret": d.secret,
+                "valueType": d.value_type,
+                "default": d.default_val,
+                "source": source,
+                "value": if d.secret { json!("") } else { effective },
+                "secretSet": secret_set,
+                "ui": { "kind": d.ui_kind },
+            })
+        })
+        .collect();
+    Ok(ApiResponse::ok(json!({ "keys": keys, "managed": [] })))
+}
+
+async fn patch_settings(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Map<String, Value>>,
+) -> Result<impl IntoResponse, ServerError> {
+    let defs: HashMap<&str, SettingDef> = runtime_setting_defs()
+        .into_iter()
+        .map(|d| (d.key, d))
+        .collect();
+    let mut updated = Vec::new();
+    let mut requires_restart = false;
+
+    for (k, v) in body {
+        let Some(def) = defs.get(k.as_str()) else {
+            continue;
+        };
+        if std::env::var(def.env).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            continue;
+        }
+        if def.secret && v == json!("") {
+            continue;
+        }
+        if def.secret && v.is_null() {
+            state.db.delete_runtime_setting(&k).await?;
+        } else {
+            state.db.set_runtime_setting(&k, v, "admin").await?;
+        }
+        updated.push(k);
+        if def.requires_restart {
+            requires_restart = true;
+        }
+    }
+    Ok(ApiResponse::ok(
+        json!({ "updated": updated, "requiresRestart": requires_restart }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct ResetSettingsBody {
+    keys: Option<Vec<String>>,
+}
+
+async fn reset_settings(
+    State(state): State<AppState>,
+    Json(body): Json<ResetSettingsBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let mut reset = Vec::new();
+    let mut skipped = Vec::new();
+    let defs: HashMap<&str, SettingDef> = runtime_setting_defs()
+        .into_iter()
+        .map(|d| (d.key, d))
+        .collect();
+
+    for key in body.keys.unwrap_or_default() {
+        if let Some(def) = defs.get(key.as_str()) {
+            if std::env::var(def.env).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                skipped.push(json!({ "key": key, "reason": format!("Overridden by {}", def.env) }));
+                continue;
+            }
+        }
+        if state.db.delete_runtime_setting(&key).await? {
+            reset.push(key);
+        }
+    }
+    Ok(ApiResponse::ok(json!({
+        "reset": reset,
+        "skipped": skipped,
+        "requiresRestart": false,
+    })))
+}
+
+async fn import_env_settings(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let mut imported = Vec::new();
+    let mut skipped_default = Vec::new();
+    let defs = runtime_setting_defs();
+    let total = defs.len();
+
+    for d in defs {
+        if std::env::var(d.env).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            if d.current_val == d.default_val {
+                skipped_default.push(d.key);
+            } else {
+                state.db.set_runtime_setting(d.key, d.current_val, "admin").await?;
+                imported.push(d.key);
+            }
+        }
+    }
+    Ok(ApiResponse::ok(json!({
+        "imported": imported,
+        "skippedAsDefault": skipped_default,
+        "failed": [],
+        "totalEnvKeys": total,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportJsonBody {
+    settings: Option<serde_json::Map<String, Value>>,
+}
+
+async fn import_json_settings(
+    State(state): State<AppState>,
+    Json(body): Json<ImportJsonBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let Some(map) = body.settings else {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "Expected a settings object",
+        )));
+    };
+    let mut imported = Vec::new();
+    let skipped: Vec<Value> = Vec::new();
+    for (k, v) in map {
+        state.db.set_runtime_setting(&k, v, "admin").await?;
+        imported.push(k);
+    }
+    Ok(ApiResponse::ok(json!({
+        "imported": imported,
+        "skipped": skipped,
+        "failed": [],
+        "requiresRestart": true,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportQuery {
+    download: Option<String>,
+}
+
+async fn export_settings(
+    State(state): State<AppState>,
+    Query(q): Query<ExportQuery>,
+) -> Result<Response, ServerError> {
+    let db_map = state.db.load_runtime_settings_map().await?;
+    let mut settings = serde_json::Map::new();
+    let mut masked = Vec::new();
+    let secret_keys: Vec<&str> = runtime_setting_defs()
+        .into_iter()
+        .filter(|d| d.secret)
+        .map(|d| d.key)
+        .collect();
+
+    for (k, v) in db_map {
+        if secret_keys.contains(&k.as_str()) {
+            settings.insert(k.clone(), Value::Null);
+            masked.push(k);
+        } else {
+            settings.insert(k, v);
+        }
+    }
+    let payload = json!({
+        "exportedAt": Utc::now().to_rfc3339(),
+        "version": state.db.settings_version(),
+        "settings": settings,
+        "maskedSecretKeys": masked,
+    });
+    if q.download.as_deref() == Some("1") {
+        let stamp = Utc::now().format("%Y-%m-%dT%H-%M-%SZ");
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"aiostreams-settings-{stamp}.json\""),
+                ),
+            ],
+            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+        )
+            .into_response());
+    }
+    Ok(ApiResponse::ok(payload).into_response())
+}
+
+// ============================================================================
+// Streams (Live, History, Bandwidth, Bans)
+// ============================================================================
+
+async fn streams_live() -> impl IntoResponse {
+    ApiResponse::ok(STREAM_TRACKER.snapshot())
+}
+
+async fn streams_live_sse() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let interval = tokio::time::interval(Duration::from_millis(1500));
+    let ticks = stream::unfold(interval, |mut iv| async move {
+        iv.tick().await;
+        let mut val = serde_json::to_value(STREAM_TRACKER.snapshot()).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("tickMs".to_string(), json!(1500));
+        }
+        Some((Ok(Event::default().data(val.to_string())), iv))
+    });
+    Sse::new(ticks).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("hb"),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamHistoryQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+    username: Option<String>,
+    transport: Option<String>,
+    q: Option<String>,
+}
+
+async fn streams_history(
+    State(state): State<AppState>,
+    Query(q): Query<StreamHistoryQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let data = state
+        .db
+        .list_stream_history(
+            q.limit.unwrap_or(50),
+            q.offset.unwrap_or(0),
+            q.username.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            q.transport.filter(|s| s == "usenet" || s == "proxy"),
+            q.q.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        )
+        .await?;
+    Ok(ApiResponse::ok(data))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteStreamHistoryBody {
+    ids: Option<Vec<String>>,
+}
+
+async fn delete_streams_history(
+    State(state): State<AppState>,
+    body: Option<Json<DeleteStreamHistoryBody>>,
+) -> Result<impl IntoResponse, ServerError> {
+    let ids = body.and_then(|b| b.0.ids);
+    let deleted = state.db.delete_stream_history(ids).await?;
+    Ok(ApiResponse::ok(json!({ "deleted": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
+struct BandwidthQuery {
+    window: Option<String>,
+}
+
+async fn streams_bandwidth(
+    State(state): State<AppState>,
+    Query(q): Query<BandwidthQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let w = match q.window.as_deref() {
+        Some("24h" | "7d" | "30d") => q.window.as_deref().unwrap(),
+        _ => "30d",
+    };
+    Ok(ApiResponse::ok(state.db.bandwidth_overview(w).await?))
+}
+
+async fn stop_stream_session(Path(id): Path<String>) -> Result<impl IntoResponse, ServerError> {
+    if !STREAM_TRACKER.stop_session(&id) {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "stream not found",
+        )));
+    }
+    Ok(ApiResponse::ok(json!({ "stopped": true })))
+}
+
+async fn kill_user_streams(Path(username): Path<String>) -> impl IntoResponse {
+    let stopped = STREAM_TRACKER.stop_user_streams(&username, None);
+    ApiResponse::ok(json!({ "stopped": stopped }))
+}
+
+async fn list_bans(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    state.db.sync_stream_bans().await?;
+    Ok(ApiResponse::ok(json!({ "bans": STREAM_TRACKER.list_bans() })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateBanBody {
+    scope: Option<String>,
+    username: Option<String>,
+    target_key: Option<String>,
+    reason: Option<String>,
+    duration_ms: Option<i64>,
+}
+
+async fn create_ban(
+    State(state): State<AppState>,
+    Json(body): Json<CreateBanBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let Some(username) = body.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "username is required",
+        )));
+    };
+    let scope = if body.scope.as_deref() == Some("target") {
+        "target"
+    } else {
+        "user"
+    };
+    if scope == "target" && body.target_key.is_none() {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "targetKey is required for a target ban",
+        )));
+    }
+    let now = Utc::now().timestamp_millis();
+    let ban = StreamBanRecord {
+        id: generate_uuid(),
+        scope: scope.to_string(),
+        username: username.to_string(),
+        target_key: if scope == "target" { body.target_key.clone() } else { None },
+        reason: body.reason,
+        created_at: now,
+        created_by: Some("admin".to_string()),
+        expires_at: body.duration_ms.filter(|d| *d > 0).map(|d| now + d),
+    };
+    let saved = state.db.create_stream_ban(ban.clone()).await?;
+    let stopped = STREAM_TRACKER.stop_user_streams(&saved.username, saved.target_key.as_deref());
+    Ok(ApiResponse::ok(json!({ "ban": saved, "stopped": stopped })))
+}
+
+async fn lift_ban(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    if !state.db.lift_stream_ban(&id).await? {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "ban not found",
+        )));
+    }
+    Ok(ApiResponse::ok(json!({ "lifted": true })))
+}
+
+// ============================================================================
+// Reports
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct PageQuery {
+    page: Option<usize>,
+}
+
+async fn list_reports(
+    State(state): State<AppState>,
+    Query(q): Query<PageQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let page_size = 25;
+    let (items, total) = state
+        .db
+        .list_app_reports(q.page.unwrap_or(1), page_size)
+        .await?;
+    Ok(ApiResponse::ok(json!({
+        "items": items,
+        "total": total,
+        "pageSize": page_size,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteReportsBody {
+    codes: Option<Vec<String>>,
+    all: Option<bool>,
+}
+
+async fn delete_reports(
+    State(state): State<AppState>,
+    Json(body): Json<DeleteReportsBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let removed = state
+        .db
+        .delete_app_reports(body.all == Some(true), body.codes.unwrap_or_default())
+        .await?;
+    Ok(ApiResponse::ok(json!({ "removed": removed })))
+}
+
+async fn get_report(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let Some(report) = state.db.get_app_report(&code).await? else {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "No report has that code",
+        )));
+    };
+    Ok(ApiResponse::ok(report))
+}
+
+async fn delete_single_report(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let removed = state.db.delete_app_reports(false, vec![code]).await?;
+    Ok(ApiResponse::ok(json!({ "removed": removed })))
+}
+
+// ============================================================================
+// Blocklist
+// ============================================================================
+
+async fn build_blocklist_snapshot(state: &AppState) -> Result<Value, ApiError> {
+    let (sources, targets, total, overrides) = state.db.blocklist_snapshot_raw().await?;
+    let settings = state
+        .db
+        .get_kv_json("blocklist", "settings")
+        .await?
+        .unwrap_or_else(|| {
+            json!({
+                "quorum": 1,
+                "backboneScope": "all",
+                "backboneGrouping": "exact",
+                "trustedBackbones": [],
+                "publicExport": false,
+                "publicExportScope": "local",
+                "publicExportPassword": "",
+            })
+        });
+    Ok(json!({
+        "counts": { "total": total, "overrides": overrides },
+        "sources": sources,
+        "targets": targets,
+        "providers": [],
+        "settings": settings,
+        "publicExportEnv": {
+            "publicExport": Value::Null,
+            "publicExportScope": Value::Null,
+            "publicExportPassword": Value::Null,
+        },
+        "backbones": { "mine": ["local"], "observed": [] },
+    }))
+}
+
+async fn blocklist_snapshot(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
+}
+
+async fn blocklist_patch_settings(
+    State(state): State<AppState>,
+    Json(patch): Json<serde_json::Map<String, Value>>,
+) -> Result<impl IntoResponse, ServerError> {
+    let mut cur = state
+        .db
+        .get_kv_json("blocklist", "settings")
+        .await?
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = cur.as_object_mut() {
+        for (k, v) in patch {
+            obj.insert(k, v);
+        }
+    }
+    state.db.set_kv_json("blocklist", "settings", cur).await?;
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlocklistEntriesQuery {
+    q: Option<String>,
+    source_id: Option<String>,
+    verdict: Option<String>,
+    kind: Option<String>,
+    page: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn blocklist_entries(
+    State(state): State<AppState>,
+    Query(q): Query<BlocklistEntriesQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let data = state
+        .db
+        .blocklist_list_entries(
+            q.q,
+            q.source_id,
+            q.verdict,
+            q.kind,
+            q.page.unwrap_or(1),
+            q.limit.unwrap_or(50),
+        )
+        .await?;
+    Ok(ApiResponse::ok(data))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddRemoteSourceBody {
+    name: Option<String>,
+    url: Option<String>,
+    trust: Option<String>,
+    refresh_seconds: Option<i64>,
+}
+
+async fn refresh_all_blocklist_sources(state: &AppState) -> Result<(usize, usize), ApiError> {
+    let sources = state.db.blocklist_list_sources_urls().await?;
+    let mut ok_cnt = 0;
+    let mut err_cnt = 0;
+    for (id, url) in sources {
+        match state.http.get(&url).timeout(Duration::from_secs(15)).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(text) = resp.text().await {
+                    let mut parsed_entries = Vec::new();
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        if let Some(arr) = v.get("entries").and_then(|x| x.as_array()).or_else(|| v.as_array()) {
+                            for item in arr {
+                                if let Some(key) = item.get("key").or_else(|| item.get("hash")).and_then(|s| s.as_str()) {
+                                    let kind = item.get("kind").and_then(|s| s.as_str()).unwrap_or("torrent");
+                                    let verdict = item.get("verdict").and_then(|s| s.as_str()).unwrap_or("dead");
+                                    let reason = item.get("reason").and_then(|s| s.as_str()).map(|s| s.to_string());
+                                    parsed_entries.push((key.to_string(), kind.to_string(), verdict.to_string(), reason));
+                                }
+                            }
+                        }
+                    }
+                    let _ = state.db.blocklist_replace_source_entries(&id, parsed_entries, "ok").await;
+                    ok_cnt += 1;
+                } else {
+                    err_cnt += 1;
+                }
+            }
+            _ => err_cnt += 1,
+        }
+    }
+    Ok((ok_cnt, err_cnt))
+}
+
+async fn blocklist_add_remote(
+    State(state): State<AppState>,
+    Json(body): Json<AddRemoteSourceBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let Some(url) = body.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::BadRequest,
+            "url is required",
+        )));
+    };
+    let name = body.name.unwrap_or_else(|| url.to_string());
+    state
+        .db
+        .blocklist_add_remote_source(
+            &name,
+            url,
+            body.trust.as_deref().unwrap_or("corroborate"),
+            body.refresh_seconds.unwrap_or(21_600),
+        )
+        .await?;
+    let (ok, fail) = refresh_all_blocklist_sources(&state).await?;
+    let mut snap = build_blocklist_snapshot(&state).await?;
+    if let Some(obj) = snap.as_object_mut() {
+        obj.insert("affected".to_string(), json!(ok));
+        obj.insert("failed".to_string(), json!(fail));
+    }
+    Ok(ApiResponse::ok(snap))
+}
+
+#[derive(Debug, Deserialize)]
+struct SourcePatchBody {
+    id: String,
+    enabled: Option<bool>,
+    trust: Option<String>,
+    name: Option<String>,
+}
+
+async fn blocklist_patch_source(
+    State(state): State<AppState>,
+    Json(body): Json<SourcePatchBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    state
+        .db
+        .blocklist_update_source(&body.id, body.enabled, body.trust, body.name)
+        .await?;
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct IdBody {
+    id: String,
+}
+
+async fn blocklist_remove_source(
+    State(state): State<AppState>,
+    Json(body): Json<IdBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let affected = state.db.blocklist_remove_source(&body.id).await?;
+    let mut snap = build_blocklist_snapshot(&state).await?;
+    if let Some(obj) = snap.as_object_mut() {
+        obj.insert("affected".to_string(), json!(affected));
+        obj.insert("failed".to_string(), json!(0));
+    }
+    Ok(ApiResponse::ok(snap))
+}
+
+async fn blocklist_clear_source(
+    State(state): State<AppState>,
+    Json(body): Json<IdBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    state
+        .db
+        .blocklist_replace_source_entries(&body.id, Vec::new(), "cleared")
+        .await?;
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
+}
+
+async fn blocklist_refresh_sources(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ServerError> {
+    let (ok, fail) = refresh_all_blocklist_sources(&state).await?;
+    let mut snap = build_blocklist_snapshot(&state).await?;
+    if let Some(obj) = snap.as_object_mut() {
+        obj.insert("affected".to_string(), json!(ok));
+        obj.insert("failed".to_string(), json!(fail));
+    }
+    Ok(ApiResponse::ok(snap))
+}
+
+async fn blocklist_noop_ok(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    Ok(ApiResponse::ok(build_blocklist_snapshot(&state).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct MarkBody {
+    key: String,
+    kind: Option<String>,
+    verdict: Option<String>,
+    reason: Option<String>,
+}
+
+async fn blocklist_mark(
+    State(state): State<AppState>,
+    Json(body): Json<MarkBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    state
+        .db
+        .blocklist_mark(
+            &body.key,
+            body.kind.as_deref().unwrap_or("torrent"),
+            body.verdict.as_deref().unwrap_or("dead"),
+            body.reason,
+        )
+        .await?;
+    Ok(ApiResponse::ok(json!({ "marked": true })))
+}
+
+async fn blocklist_unmark(
+    State(state): State<AppState>,
+    Json(body): Json<MarkBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    state.db.blocklist_unmark(&body.key, body.reason).await?;
+    Ok(ApiResponse::ok(json!({ "unmarked": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteKeysBody {
+    keys: Option<Vec<String>>,
+    key: Option<String>,
+}
+
+async fn blocklist_delete_entries(
+    State(state): State<AppState>,
+    Json(body): Json<DeleteKeysBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let mut keys = body.keys.unwrap_or_default();
+    if let Some(k) = body.key {
+        keys.push(k);
+    }
+    let deleted = state.db.blocklist_delete_entries(keys).await?;
+    Ok(ApiResponse::ok(json!({ "deleted": deleted })))
+}
+
+async fn blocklist_overrides(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    Ok(ApiResponse::ok(
+        json!({ "overrides": state.db.blocklist_list_overrides().await? }),
+    ))
+}
+
+async fn blocklist_delete_override(
+    State(state): State<AppState>,
+    Json(body): Json<DeleteKeysBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let mut deleted = 0;
+    if let Some(k) = body.key {
+        deleted += state.db.blocklist_delete_override(&k).await?;
+    }
+    for k in body.keys.unwrap_or_default() {
+        deleted += state.db.blocklist_delete_override(&k).await?;
+    }
+    Ok(ApiResponse::ok(json!({ "deleted": deleted })))
+}
+
+async fn blocklist_export(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let data = state
+        .db
+        .blocklist_list_entries(None, None, None, None, 1, 500)
+        .await?;
+    Ok(ApiResponse::ok(data))
+}
+
+// ============================================================================
+// Arr (Sonarr / Radarr)
+// ============================================================================
+
+async fn arr_get_instances(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let raw = state
+        .db
+        .get_kv_json("arr", "instances")
+        .await?
+        .unwrap_or_else(|| json!([]));
+    let masked: Vec<Value> = raw
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut item| {
+            let has_key = item
+                .get("apiKey")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("apiKey");
+                obj.insert("hasApiKey".to_string(), json!(has_key));
+            }
+            item
+        })
+        .collect();
+    Ok(ApiResponse::ok(json!({ "instances": masked })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ArrInstancesBody {
+    instances: Vec<Value>,
+}
+
+async fn arr_put_instances(
+    State(state): State<AppState>,
+    Json(body): Json<ArrInstancesBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let existing = state
+        .db
+        .get_kv_json("arr", "instances")
+        .await?
+        .unwrap_or_else(|| json!([]));
+    let prev_keys: HashMap<String, String> = existing
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| {
+            let id = v.get("id")?.as_str()?.to_string();
+            let key = v.get("apiKey")?.as_str()?.to_string();
+            Some((id, key))
+        })
+        .collect();
+
+    let mut saved = Vec::new();
+    for mut inst in body.instances {
+        let id = inst
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(generate_uuid);
+        if let Some(obj) = inst.as_object_mut() {
+            obj.insert("id".to_string(), json!(id));
+            if obj.get("apiKey").and_then(|v| v.as_str()) == Some("__stored__") {
+                if let Some(prev) = prev_keys.get(&id) {
+                    obj.insert("apiKey".to_string(), json!(prev));
+                }
+            }
+        }
+        saved.push(inst);
+    }
+    state.db.set_kv_json("arr", "instances", Value::Array(saved)).await?;
+    arr_get_instances(State(state)).await
+}
+
+async fn arr_test_instance(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ServerError> {
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim_end_matches('/');
+    let mut api_key = body.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if api_key == "__stored__" {
+        if let Some(id) = body.get("id").and_then(|v| v.as_str()) {
+            if let Ok(Some(existing)) = state.db.get_kv_json("arr", "instances").await {
+                if let Some(found) = existing
+                    .as_array()
+                    .and_then(|a| a.iter().find(|x| x.get("id").and_then(|v| v.as_str()) == Some(id)))
+                {
+                    api_key = found.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                }
+            }
+        }
+    }
+    if url.is_empty() {
+        return Ok(ApiResponse::ok(json!({ "ok": false, "error": "URL is required" })));
+    }
+    let test_url = format!("{url}/api/v3/system/status");
+    match state
+        .http
+        .get(&test_url)
+        .header("X-Api-Key", api_key)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let info = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+            Ok(ApiResponse::ok(json!({
+                "ok": true,
+                "version": info.get("version"),
+                "appName": info.get("appName"),
+            })))
+        }
+        Ok(resp) => Ok(ApiResponse::ok(
+            json!({ "ok": false, "error": format!("HTTP {}", resp.status()) }),
+        )),
+        Err(e) => Ok(ApiResponse::ok(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
+async fn arr_get_queue_rules(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let rules = state
+        .db
+        .get_kv_json("arr", "queue_rules")
+        .await?
+        .unwrap_or_else(|| json!([]));
+    Ok(ApiResponse::ok(json!({ "rules": rules })))
+}
+
+async fn arr_put_queue_rules(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ServerError> {
+    let rules = body.get("rules").cloned().unwrap_or_else(|| json!([]));
+    state.db.set_kv_json("arr", "queue_rules", rules.clone()).await?;
+    Ok(ApiResponse::ok(json!({ "rules": rules })))
+}
+
+async fn arr_run_repairs() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "checked": 0, "repaired": 0 }))
+}
+
+// ============================================================================
+// Engine, Usenet, Torrents, Media Info, FUSE Shares
+// ============================================================================
+
+async fn engine_status() -> impl IntoResponse {
+    let off = json!({
+        "state": "off",
+        "route": { "ok": false, "failures": [] }
+    });
+    ApiResponse::ok(json!({
+        "program": { "running": false, "version": Value::Null, "pid": Value::Null },
+        "engines": { "usenet": off.clone(), "torrent": off },
+        "library": { "usenet": 0, "torrent": 0 },
+        "disk": { "usenetBytes": 0, "torrentBytes": 0 },
+    }))
+}
+
+async fn engine_library() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "items": [], "total": 0 }))
+}
+
+async fn engine_library_stream() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let pending = stream::pending::<Result<Event, Infallible>>();
+    Sse::new(pending).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("hb"),
+    )
+}
+
+async fn engine_protect() -> Result<impl IntoResponse, ServerError> {
+    Err(ServerError(ApiError::with_message(
+        ErrorCode::NotFound,
+        "No such item in the library",
+    )))
+}
+
+async fn engine_archive() -> Result<impl IntoResponse, ServerError> {
+    Err(ServerError(ApiError::with_message(
+        ErrorCode::NotFound,
+        "No such item in the library",
+    )))
+}
+
+fn empty_usenet_live() -> Value {
+    json!({
+        "live": {
+            "activeStreams": 0,
+            "currentBytesPerSec": 0,
+            "peakBytesPerSec": 0,
+            "articlesLastMinute": 0,
+            "errorsLastMinute": 0,
+            "memoryHeld": 0,
+            "memoryBudget": 0,
+            "bytesLastMinute": 0,
+        },
+        "pool": {
+            "providers": [],
+            "globalDownloadsInUse": 0,
+            "globalDownloadMax": 0,
+            "globalDownloadsOnWire": 0,
+            "globalDownloadsWaiting": 0,
+        },
+        "cache": { "hits": 0, "misses": 0, "hitRate": 0, "diskBytes": 0, "diskCount": 0, "diskHits": 0 },
+        "streams": [],
+    })
+}
+
+async fn usenet_stats() -> impl IntoResponse {
+    let mut base = empty_usenet_live();
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert("window".to_string(), json!("24h"));
+        obj.insert("generatedAt".to_string(), json!(Utc::now().timestamp_millis()));
+        obj.insert("bucketMs".to_string(), json!(3_600_000));
+        obj.insert(
+            "totals".to_string(),
+            json!({
+                "articles": 0, "bytes": 0, "errors": 0, "missing": 0,
+                "undecodable": 0, "avgLatencyMs": Value::Null, "avgArticleMs": 0, "avgBytesPerSec": 0
+            }),
+        );
+        obj.insert("providers".to_string(), json!([]));
+        obj.insert("indexers".to_string(), json!([]));
+        obj.insert("throughput".to_string(), json!([]));
+    }
+    ApiResponse::ok(base)
+}
+
+async fn usenet_reset() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "reset": true }))
+}
+
+async fn usenet_live() -> impl IntoResponse {
+    ApiResponse::ok(empty_usenet_live())
+}
+
+async fn usenet_live_sse() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let mut payload = empty_usenet_live();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("tickMs".to_string(), json!(1500));
+    }
+    let frame = Event::default().data(payload.to_string());
+    let ticks = stream::once(async move { Ok(frame) }).chain(stream::pending());
+    Sse::new(ticks).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("hb"),
+    )
+}
+
+async fn usenet_get_providers(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let raw = state
+        .db
+        .get_kv_json("usenet", "providers")
+        .await?
+        .unwrap_or_else(|| json!([]));
+    let masked: Vec<Value> = raw
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut item| {
+            let has_pw = item
+                .get("password")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            if let Some(obj) = item.as_object_mut() {
+                if has_pw {
+                    obj.insert("password".to_string(), json!("__stored__"));
+                }
+            }
+            item
+        })
+        .collect();
+    Ok(ApiResponse::ok(json!({ "providers": masked })))
+}
+
+async fn usenet_put_providers(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ServerError> {
+    let providers = body.get("providers").cloned().unwrap_or_else(|| json!([]));
+    state.db.set_kv_json("usenet", "providers", providers).await?;
+    usenet_get_providers(State(state)).await
+}
+
+async fn usenet_test_provider(Json(body): Json<Value>) -> impl IntoResponse {
+    let host = body.get("host").and_then(|v| v.as_str()).unwrap_or("");
+    let port = body.get("port").and_then(|v| v.as_u64()).unwrap_or(563);
+    if host.is_empty() {
+        return ApiResponse::ok(json!({ "ok": false, "error": "host is required" }));
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect((host, port as u16)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => ApiResponse::ok(json!({ "ok": true })),
+        Ok(Err(e)) => ApiResponse::ok(json!({ "ok": false, "error": e.to_string() })),
+        Err(_) => ApiResponse::ok(json!({ "ok": false, "error": "Connection timed out" })),
+    }
+}
+
+async fn torrents_overview() -> impl IntoResponse {
+    ApiResponse::ok(json!({
+        "running": false,
+        "status": { "streams": 0, "downRate": 0, "upRate": 0 },
+        "torrents": [],
+    }))
+}
+
+async fn torrents_activity() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "entries": [], "total": 0 }))
+}
+
+async fn torrents_clear() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "removed": 0 }))
+}
+
+async fn media_info_summary() -> impl IntoResponse {
+    ApiResponse::ok(json!({
+        "totals": { "stored": 0, "probed": 0, "failed": 0 },
+        "sharing": { "enabled": false, "stored": { "running": false } },
+    }))
+}
+
+async fn media_info_live() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "active": Value::Null, "queued": [], "concurrency": 0 }))
+}
+
+async fn media_info_live_sse() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let frame = Event::default().data(
+        json!({ "active": Value::Null, "queued": [], "concurrency": 0 }).to_string(),
+    );
+    let ticks = stream::once(async move { Ok(frame) }).chain(stream::pending());
+    Sse::new(ticks).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("hb"),
+    )
+}
+
+async fn media_info_page() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "items": [], "total": 0, "capped": false }))
+}
+
+async fn media_info_share() -> impl IntoResponse {
+    ApiResponse::ok(json!({ "started": false }))
+}
+
+async fn fuse_status() -> impl IntoResponse {
+    ApiResponse::ok(json!({
+        "enabled": false,
+        "state": "off",
+        "mountPath": "/mnt/aiostreams",
+        "allowOther": false,
+        "available": false,
+        "reason": "Native FUSE daemon is not enabled in this container",
+        "arrMountDir": "/mnt/aiostreams",
+    }))
+}

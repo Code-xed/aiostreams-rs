@@ -34,7 +34,7 @@ pub struct CreatedUserCredentials {
 /// Thread-safe SQLite database handle backing users, aliases, templates, and SQL cache.
 #[derive(Clone)]
 pub struct Database {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 impl Database {
@@ -104,6 +104,8 @@ impl Database {
             ",
         )
         .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))?;
+
+        crate::dashboard_store::ensure_tables(&conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),

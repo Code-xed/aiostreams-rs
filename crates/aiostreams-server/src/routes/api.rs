@@ -42,6 +42,16 @@ use crate::state::{ApiResponse, AppState, ServerError};
 pub fn router() -> Router<AppState> {
     Router::new()
         .nest("/auth", super::auth::router())
+        .nest("/dashboard", super::dashboard::router())
+        .nest("/profiles", super::extras::profiles_router())
+        .nest("/linked-accounts", super::extras::linked_accounts_router())
+        .nest("/reports", super::extras::reports_router())
+        .nest("/sabnzbd", super::extras::sabnzbd_router())
+        .nest("/qbittorrent", super::extras::qbittorrent_router())
+        .nest("/jellyfin", super::extras::jellyfin_api_router())
+        .nest("/usenet", super::extras::usenet_api_router())
+        .nest("/engine", super::extras::engine_api_router())
+        .route("/oauth/exchange/gdrive", post(super::extras::gdrive_oauth_exchange))
         .route("/health", get(health))
         .route("/status", get(status))
         .route(
@@ -61,8 +71,15 @@ pub fn router() -> Router<AppState> {
         .route("/user/alias", post(create_alias))
         .route("/user/encrypt", post(encrypt_user_payload))
         .route("/user/decrypt", post(decrypt_user_payload))
+        .route("/user/verify", post(super::extras::user_verify))
+        .route("/user/analytics", get(super::extras::user_analytics))
+        .route("/user/client-agents", get(super::extras::user_client_agents))
+        .route("/user/watch-state", get(super::extras::user_watch_state))
+        .route("/user/variants/evaluate", post(super::extras::user_variants_evaluate))
+        .route("/user/health-checks/test", post(super::extras::user_health_checks_test))
         .route("/format", post(format_preview))
         .route("/proxy/public-ip", get(proxy_public_ip))
+        .route("/proxy/generate", post(super::extras::proxy_generate))
         .route("/proxy/{token}/{filename}", get(builtin_proxy))
         .route("/proxy/{token}", get(builtin_proxy_no_filename))
         .route("/search", get(search_api_get).post(search_api_post))
@@ -193,8 +210,8 @@ async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, Serv
             "protected": GLOBAL_CONFIG.auth_required,
             "searchApiDisabled": !GLOBAL_CONFIG.enable_search_api,
             "nabApiDisabled": !GLOBAL_CONFIG.enable_nab_api,
-            "analyticsEnabled": false,
-            "userAnalyticsEnabled": false,
+            "analyticsEnabled": GLOBAL_CONFIG.analytics_enabled,
+            "userAnalyticsEnabled": GLOBAL_CONFIG.user_analytics_enabled,
             "configSessionsEnabled": GLOBAL_CONFIG.config_sessions_enabled,
             "loggingSensitiveInfo": false,
             "community": { "url": Value::Null },
@@ -205,7 +222,7 @@ async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, Serv
                 "localLoginEnabled": GLOBAL_CONFIG.oidc.allow_local_login,
             },
             "jellyfin": {
-                "enabled": false,
+                "enabled": GLOBAL_CONFIG.jellyfin_enabled,
                 "maxVersions": 0,
                 "maxAppVersions": 0,
                 "resolveOnOpen": false,
@@ -726,10 +743,29 @@ async fn builtin_proxy_no_filename(
 
 async fn builtin_proxy(
     State(state): State<AppState>,
-    Path((token, _filename)): Path<(String, String)>,
+    Path((token, filename)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ServerError> {
-    let (_auth, payload) = BuiltinProxy::decode_token(&token)?;
+    use aiostreams_core::crypto::generate_uuid;
+    use aiostreams_core::dashboard_store::StreamHistoryItem;
+    use aiostreams_core::telemetry::STREAM_TRACKER;
+    use chrono::Utc;
+    use futures::StreamExt;
+    use std::sync::atomic::Ordering;
+
+    let (auth_user, payload) = BuiltinProxy::decode_token(&token)?;
+    let target_key = payload
+        .url
+        .split('?')
+        .next()
+        .unwrap_or(&payload.url)
+        .to_string();
+    if let Some(ban) = STREAM_TRACKER.is_banned(&auth_user, &target_key) {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::Forbidden,
+            ban.reason.unwrap_or_else(|| "Stream access blocked".to_string()),
+        )));
+    }
 
     let mut req = state.http.get(&payload.url);
     if let Some(range) = headers.get(header::RANGE) {
@@ -748,6 +784,7 @@ async fn builtin_proxy(
 
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_len = upstream.content_length().unwrap_or(0);
     let mut builder = Response::builder().status(status);
     for h_name in [
         header::CONTENT_TYPE,
@@ -766,7 +803,84 @@ async fn builtin_proxy(
         }
     }
 
-    let body = Body::from_stream(upstream.bytes_stream());
+    let client_ip = headers
+        .get("x-forwarded-for")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string());
+    let session_id = generate_uuid();
+    let cancelled = STREAM_TRACKER.start_session(
+        session_id.clone(),
+        "proxy",
+        &auth_user,
+        client_ip,
+        &target_key,
+        if filename.is_empty() {
+            payload.filename.clone()
+        } else {
+            Some(filename)
+        },
+        Some(target_key),
+        content_len,
+        0,
+    );
+
+    struct StreamCleanupGuard {
+        session_id: String,
+        db: aiostreams_core::Database,
+    }
+    impl Drop for StreamCleanupGuard {
+        fn drop(&mut self) {
+            if let Some((sess, reason)) = STREAM_TRACKER.finish_session(&self.session_id) {
+                let db = self.db.clone();
+                let item = StreamHistoryItem {
+                    id: sess.id,
+                    transport: sess.transport,
+                    username: sess.username,
+                    client_ip: sess.client_ip,
+                    target_key: sess.target_key,
+                    filename: sess.filename,
+                    display_url: sess.display_url,
+                    size: sess.size,
+                    bytes_served: sess.bytes_served,
+                    requests: sess.requests,
+                    started_at: sess.started_at,
+                    last_seen_at: sess.last_seen_at,
+                    ended_at: Utc::now().timestamp_millis(),
+                    end_reason: reason.to_string(),
+                    instance_id: sess.instance_id,
+                };
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        db.record_stream_history(item).await;
+                    });
+                }
+            }
+        }
+    }
+
+    let guard = std::sync::Arc::new(StreamCleanupGuard {
+        session_id: session_id.clone(),
+        db: state.db.clone(),
+    });
+    let tracked_stream = upstream.bytes_stream().map(move |chunk| {
+        let _keep_alive = &guard;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Stream stopped by administrator",
+            ));
+        }
+        match chunk {
+            Ok(bytes) => {
+                STREAM_TRACKER.record_bytes(&session_id, bytes.len());
+                Ok(bytes)
+            }
+            Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
+        }
+    });
+
+    let body = Body::from_stream(tracked_stream);
     builder.body(body).map_err(|e| {
         ServerError(ApiError::with_message(
             ErrorCode::InternalServerError,

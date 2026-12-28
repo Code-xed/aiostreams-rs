@@ -77,6 +77,17 @@ pub struct AppConfig {
     pub subtitle_cache_ttl_secs: u64,
     pub pipeline_cache_ttl_secs: u64,
     pub max_cache_size: usize,
+    pub analytics_enabled: bool,
+    pub user_analytics_enabled: bool,
+    pub system_lifecycle_enabled: bool,
+    pub allow_app_reports: bool,
+    pub jellyfin_enabled: bool,
+    pub jellyfin_url: Option<String>,
+    pub google_client_id: Option<String>,
+    pub google_client_secret: Option<String>,
+    pub google_redirect_uri: Option<String>,
+    pub proxy_connection_limit: usize,
+    pub proxy_bandwidth_limit: u64,
 }
 
 impl AppConfig {
@@ -268,6 +279,17 @@ impl AppConfig {
             subtitle_cache_ttl_secs: env_u64("SUBTITLE_CACHE_TTL", 3600),
             pipeline_cache_ttl_secs: env_u64("PIPELINE_CACHE_TTL", 60),
             max_cache_size: env_usize("MAX_CACHE_SIZE", 5000),
+            analytics_enabled: env_bool("ANALYTICS_ENABLED", true),
+            user_analytics_enabled: env_bool("USER_ANALYTICS_ENABLED", true),
+            system_lifecycle_enabled: env_bool("SYSTEM_LIFECYCLE_ENABLED", false),
+            allow_app_reports: env_bool("ALLOW_APP_REPORTS", true),
+            jellyfin_enabled: env_bool("JELLYFIN_ENABLED", false),
+            jellyfin_url: env_opt("JELLYFIN_URL").map(|s| s.trim_end_matches('/').to_string()),
+            google_client_id: env_opt("GOOGLE_CLIENT_ID"),
+            google_client_secret: env_opt("GOOGLE_CLIENT_SECRET"),
+            google_redirect_uri: env_opt("GOOGLE_REDIRECT_URI"),
+            proxy_connection_limit: env_usize("BUILTIN_PROXY_CONNECTION_LIMIT", 0),
+            proxy_bandwidth_limit: env_u64("BUILTIN_PROXY_BANDWIDTH_LIMIT", 0),
         })
     }
 

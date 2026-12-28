@@ -108,10 +108,12 @@ async fn public_stream() -> Json<aiostreams_core::AioStreamResponse> {
 
 async fn auth_manifest(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((uuid, encrypted_password)): Path<(String, String)>,
 ) -> Result<Json<Manifest>, ServerError> {
     let user_data = state.load_effective_user(&uuid, &encrypted_password).await?;
     assert_config_access_key(&user_data)?;
+    record_stremio_analytics(&state, &headers, Some(&uuid), "manifest", &user_data, Vec::new());
     let mut engine = AioStreams::new(
         user_data.clone(),
         AioStreamsOptions {
@@ -125,6 +127,7 @@ async fn auth_manifest(
 
 async fn alias_manifest(
     state: State<AppState>,
+    headers: HeaderMap,
     Path(alias): Path<String>,
 ) -> Result<Json<Manifest>, ServerError> {
     let (uuid, enc_pw) = state
@@ -132,7 +135,64 @@ async fn alias_manifest(
         .resolve_alias(&alias)
         .await?
         .ok_or_else(|| ApiError::new(ErrorCode::UserInvalidDetails))?;
-    auth_manifest(state, Path((uuid, enc_pw))).await
+    auth_manifest(state, headers, Path((uuid, enc_pw))).await
+}
+
+fn record_stremio_analytics(
+    state: &AppState,
+    headers: &HeaderMap,
+    uuid: Option<&str>,
+    resource: &str,
+    user_data: &UserData,
+    addon_samples: Vec<aiostreams_core::dashboard_store::AddonAnalyticsSample>,
+) {
+    let ip = headers
+        .get("x-forwarded-for")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string())
+        .unwrap_or_else(|| "0.0.0.0".to_string());
+    let ua = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let addons: Vec<String> = user_data
+        .presets
+        .as_ref()
+        .map(|p| p.iter().map(|x| x.preset_type.clone()).collect())
+        .unwrap_or_default();
+    let services: Vec<String> = user_data
+        .services
+        .as_ref()
+        .map(|s| {
+            s.iter()
+                .filter(|x| x.enabled.unwrap_or(true))
+                .map(|x| x.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let formatter = user_data
+        .formatter
+        .as_ref()
+        .map(|f| f.id.clone())
+        .unwrap_or_else(|| "gdrive".to_string());
+    let db = state.db.clone();
+    let uid = uuid.map(str::to_string);
+    let res_s = resource.to_string();
+    tokio::spawn(async move {
+        db.record_request_analytics(
+            uid.as_deref(),
+            &res_s,
+            &ip,
+            ua.as_deref(),
+            addons,
+            services,
+            formatter,
+            addon_samples,
+            None,
+        )
+        .await;
+    });
 }
 
 fn build_manifest(user_data: Option<&UserData>, engine: &AioStreams) -> Manifest {
@@ -217,7 +277,7 @@ async fn auth_stream(
             .unwrap_or(false),
     };
 
-    let mut engine = AioStreams::new(user_data, AioStreamsOptions::default());
+    let mut engine = AioStreams::new(user_data.clone(), AioStreamsOptions::default());
     if let Err(e) = engine.initialise().await {
         return Ok(Json(StremioTransformer::create_dynamic_error(
             "stream",
@@ -226,6 +286,22 @@ async fn auth_stream(
     }
     let disable_autoplay = engine.should_stop_auto_play(&media_type, id);
     let response = engine.get_streams(id, &media_type).await?;
+    let addon_samples: Vec<aiostreams_core::dashboard_store::AddonAnalyticsSample> = response
+        .data
+        .statistics
+        .iter()
+        .map(|s| aiostreams_core::dashboard_store::AddonAnalyticsSample {
+            preset_type: s.title.clone(),
+            instance_hash: s.title.clone(),
+            addon_name: Some(s.title.clone()),
+            status: "ok".to_string(),
+            latency_ms: 0,
+            raw_count: 1,
+            final_count: 1,
+            error_kind: None,
+        })
+        .collect();
+    record_stremio_analytics(&state, &headers, Some(&uuid), "stream", &user_data, addon_samples);
     let fmt_ctx = engine.formatter_context();
     Ok(Json(transformer.transform_streams(
         &response,

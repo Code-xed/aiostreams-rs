@@ -105,6 +105,16 @@ jobs:
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/auth/me | grep -q '"isAdmin":true'
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/stremio/configure | grep -q '/assets/js/'
           curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/dashboard/ | grep -q '/assets/js/'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/api/v1/dashboard/system)" = "401"
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/system | grep -q '"cores"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/logs | grep -q '"logs"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/analytics/overview | grep -q '"totalUsers"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/users | grep -q '"items"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/tasks | grep -q '"tasks"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/cache | grep -q '"instances"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/settings | grep -q '"keys"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/streams/live | grep -q '"streams"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/profiles | grep -q '"profiles"'
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'

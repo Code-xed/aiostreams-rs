@@ -901,3 +901,68 @@ async fn test_db_config_sessions_and_password_change() {
         .expect("get user with new password");
     assert_eq!(reloaded.addon_name.as_deref(), Some("Session Test"));
 }
+
+#[tokio::test]
+async fn test_dashboard_store_analytics_profiles_reports_settings_and_blocklist() {
+    let db = Database::open(":memory:").expect("open in-memory db");
+    let creds = db
+        .create_user(
+            UserData {
+                addon_name: Some("Dash Test".to_string()),
+                ..Default::default()
+            },
+            "dashpass99",
+        )
+        .await
+        .expect("create user");
+
+    // Profiles
+    let prof = db
+        .save_profile(&"admin", &creds.uuid, &creds.encrypted_password, "Main Profile")
+        .await
+        .expect("save profile");
+    assert_eq!(db.list_profiles("admin").await.unwrap().len(), 1);
+    db.update_profile("admin", &prof.id, Some("Renamed".into()), Some(Some("main-alias".into())))
+        .await
+        .expect("update profile");
+    let opened = db.open_profile_secret("admin", &prof.id).await.unwrap().unwrap();
+    assert_eq!(opened.0, creds.uuid);
+    assert!(db.delete_profile("admin", &prof.id).await.unwrap());
+
+    // Analytics & client agents
+    db.record_request_analytics(
+        Some(&creds.uuid),
+        "stream",
+        "192.168.1.44",
+        Some("Stremio/4.4"),
+        vec!["torrentio".into()],
+        vec!["realdebrid".into()],
+        "gdrive".into(),
+        vec![],
+        None,
+    )
+    .await;
+    let overview = db.analytics_overview().await.unwrap();
+    assert_eq!(overview["totalUsers"], 1);
+    assert_eq!(overview["requests24h"], 1);
+    let agents = db.list_client_agents(&creds.uuid).await.unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].user_agent, "Stremio/4.4");
+
+    // App reports
+    let code = db
+        .create_app_report("desktop", Some("2.39.3".into()), "Crash on launch", serde_json::json!({}), None)
+        .await
+        .unwrap();
+    let (items, total) = db.list_app_reports(1, 25).await.unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(items.len(), 1);
+    assert!(db.get_app_report(&code).await.unwrap().is_some());
+
+    // Blocklist
+    db.blocklist_mark("btih:deadbeef", "torrent", "fake", Some("corrupt".into()))
+        .await
+        .unwrap();
+    let entries = db.blocklist_list_entries(None, None, None, None, 1, 20).await.unwrap();
+    assert_eq!(entries["total"], 1);
+}

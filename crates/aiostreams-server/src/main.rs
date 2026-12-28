@@ -1,4 +1,5 @@
 mod auth_middleware;
+mod logging;
 mod routes;
 mod state;
 
@@ -14,6 +15,7 @@ use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
+use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
 
 use aiostreams_core::constants::{AIOSTREAMS_VERSION, API_VERSION};
@@ -85,9 +87,17 @@ async fn main() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(cfg.log_level.as_str()));
     if cfg.log_format == "json" {
-        fmt().json().with_env_filter(filter).init();
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt::layer().json())
+            .with(logging::LogRingLayer)
+            .init();
     } else {
-        fmt().with_env_filter(filter).init();
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt::layer())
+            .with(logging::LogRingLayer)
+            .init();
     }
 
     if cfg.secret_key_auto_generated {
@@ -115,6 +125,23 @@ async fn main() -> anyhow::Result<()> {
         frontend_dir: frontend_dir.clone(),
     };
 
+    if let Err(e) = state.db.sync_stream_bans().await {
+        tracing::warn!("Failed to sync stream bans on startup: {e}");
+    }
+    tokio::spawn(async {
+        aiostreams_core::telemetry::SYSTEM_METRICS.record_sample();
+        let boot_until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let delay = if tokio::time::Instant::now() < boot_until {
+                std::time::Duration::from_millis(1250)
+            } else {
+                std::time::Duration::from_secs(5)
+            };
+            tokio::time::sleep(delay).await;
+            aiostreams_core::telemetry::SYSTEM_METRICS.record_sample();
+        }
+    });
+
     let api_prefix = format!("/api/v{API_VERSION}");
     let mut app = Router::new()
         .route(
@@ -140,7 +167,10 @@ async fn main() -> anyhow::Result<()> {
         .nest(&api_prefix, routes::api::router())
         .nest("/stremio", routes::stremio::router())
         .nest("/chilllink", routes::chilllink::router())
-        .nest("/builtins", routes::builtins::router());
+        .nest("/builtins", routes::builtins::router())
+        .nest("/blocklist", routes::extras::public_blocklist_router())
+        .nest("/webdav", routes::extras::webdav_router())
+        .nest("/party", routes::extras::party_router());
 
     if let Some(ref dir) = frontend_dir {
         app = app
