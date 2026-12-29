@@ -302,6 +302,7 @@ mod tests {
                 instance_id: "trakt-1".to_string(),
                 enabled: true,
                 options: opts,
+                category: None,
             }]),
             ..Default::default()
         };
