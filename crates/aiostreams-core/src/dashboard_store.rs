@@ -368,6 +368,8 @@ pub struct ClientAgentItem {
     pub requests: u64,
 }
 
+pub type EngineLibraryFileTuple = (String, String, u64, Option<String>, Option<String>);
+
 impl Database {
     async fn run_db<F, R>(&self, f: F) -> Result<R, ApiError>
     where
@@ -2996,7 +2998,7 @@ impl Database {
         kept: bool,
         client_added: bool,
         total_size: u64,
-        files: Vec<(String, String, u64, Option<String>, Option<String>)>,
+        files: Vec<EngineLibraryFileTuple>,
     ) -> Result<(), ApiError> {
         let now_ms = Utc::now().timestamp_millis();
         let k_s = kind.to_string();
@@ -3062,6 +3064,7 @@ impl Database {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn engine_library_list(
         &self,
         kind: Option<String>,
@@ -3195,9 +3198,7 @@ impl Database {
 
             let asc = dir.as_deref() == Some("asc");
             match sort.as_deref() {
-                Some("name") => {
-                    list.sort_unstable_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
-                }
+                Some("name") => list.sort_unstable_by_key(|a| a.0.to_ascii_lowercase()),
                 Some("size") => list.sort_unstable_by_key(|a| a.1),
                 Some("added") => list.sort_unstable_by_key(|a| a.2),
                 _ => list.sort_unstable_by_key(|a| a.3),

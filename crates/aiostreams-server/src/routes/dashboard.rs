@@ -1595,7 +1595,9 @@ async fn blocklist_refresh_sources(
     Ok(ApiResponse::ok(snap))
 }
 
-fn parse_blocklist_payload(text: &str) -> Vec<(String, String, String, Option<String>)> {
+type BlocklistTuple = (String, String, String, Option<String>);
+
+fn parse_blocklist_payload(text: &str) -> Vec<BlocklistTuple> {
     let mut parsed_entries = Vec::new();
     let infer_kind = |k: &str| -> &'static str {
         if k.starts_with("wd1:") || k.starts_with("nh1:") {
@@ -1604,7 +1606,7 @@ fn parse_blocklist_payload(text: &str) -> Vec<(String, String, String, Option<St
             "torrent"
         }
     };
-    let push_obj = |item: &Value, out: &mut Vec<(String, String, String, Option<String>)>| {
+    let push_obj = |item: &Value, out: &mut Vec<BlocklistTuple>| {
         if let Some(key) = item
             .get("key")
             .or_else(|| item.get("fingerprint"))

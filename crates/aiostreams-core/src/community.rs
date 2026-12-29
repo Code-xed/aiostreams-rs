@@ -217,7 +217,9 @@ pub fn encode_pack(
     Some(B64.encode(compressed))
 }
 
-pub fn decode_pack(pack_b64: &str) -> Option<(Option<String>, Vec<(String, Value)>)> {
+pub type DecodedPack = (Option<String>, Vec<(String, Value)>);
+
+pub fn decode_pack(pack_b64: &str) -> Option<DecodedPack> {
     let bytes = B64.decode(pack_b64).ok()?;
     if bytes.first().copied() != Some(PACK_FORMAT) || bytes.len() < 2 {
         return None;
