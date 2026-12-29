@@ -292,14 +292,14 @@ fn user_id_for(uuid: &str, profile_id: &str) -> String {
 fn mint_token(payload: &TokenPayload) -> String {
     let json = serde_json::to_string(payload).unwrap_or_default();
     let b64 = to_url_safe_base64(json.as_bytes());
-    let sig = hmac_sha256_hex(GLOBAL_CONFIG.secret_key.as_bytes(), &b64);
+    let sig = hmac_sha256_hex(&GLOBAL_CONFIG.secret_key, &b64);
     format!("jf1.{b64}.{sig}")
 }
 
 fn verify_token(raw: &str) -> Option<TokenPayload> {
     let rest = raw.strip_prefix("jf1.")?;
     let (b64, sig) = rest.split_once('.')?;
-    let expected = hmac_sha256_hex(GLOBAL_CONFIG.secret_key.as_bytes(), b64);
+    let expected = hmac_sha256_hex(&GLOBAL_CONFIG.secret_key, b64);
     if expected != sig {
         return None;
     }
@@ -1110,10 +1110,17 @@ fn descriptor_from_meta(m: &Meta, item_id_override: Option<String>) -> CachedDes
             })
         });
     let rating = m
-        .imdb_rating
-        .as_ref()
+        .extra
+        .get("imdbRating")
         .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())));
-    let runtime_ms = m.runtime.as_deref().and_then(parse_runtime_ms);
+    let runtime_ms = m
+        .runtime
+        .as_ref()
+        .and_then(|v| {
+            v.as_f64()
+                .map(|n| n * 60_000.0)
+                .or_else(|| v.as_str().and_then(parse_runtime_ms))
+        });
     let item_id = item_id_override.unwrap_or_else(|| encode_item_id("item", &format!("{}|{}", m.meta_type, m.id)));
     let desc = CachedDescriptor {
         item_id,
@@ -1333,13 +1340,13 @@ fn build_media_sources(
                     for (ai, a) in audios.iter().enumerate() {
                         media_streams.push(json!({
                             "Codec": a.codec.clone().unwrap_or_else(|| "aac".to_string()),
-                            "Language": a.language.clone().unwrap_or_else(|| "und".to_string()),
+                            "Language": a.lang.clone().unwrap_or_else(|| "und".to_string()),
                             "Type": "Audio",
                             "Index": ai + 1,
                             "IsDefault": a.default.unwrap_or(ai == 0),
                             "IsForced": false,
                             "Channels": 2,
-                            "DisplayTitle": a.language.clone().unwrap_or_else(|| format!("Audio {}", ai + 1)),
+                            "DisplayTitle": a.lang.clone().unwrap_or_else(|| format!("Audio {}", ai + 1)),
                         }));
                     }
                 } else {

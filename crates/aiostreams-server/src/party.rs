@@ -104,7 +104,7 @@ fn max_parties() -> usize {
 fn ticket_key() -> Vec<u8> {
     let mut h = Sha256::new();
     h.update(b"party-ticket:");
-    h.update(GLOBAL_CONFIG.secret_key.as_bytes());
+    h.update(GLOBAL_CONFIG.secret_key);
     h.finalize().to_vec()
 }
 
@@ -156,7 +156,7 @@ fn random_member_id() -> String {
 fn hash_address(addr: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"party-address:");
-    h.update(GLOBAL_CONFIG.secret_key.as_bytes());
+    h.update(GLOBAL_CONFIG.secret_key);
     h.update(addr.as_bytes());
     let digest = h.finalize();
     URL_SAFE_NO_PAD.encode(&digest[..16])
@@ -196,7 +196,7 @@ fn extract_bearer_or_session(headers: &HeaderMap) -> Option<String> {
 
 fn is_valid_server_user(token: Option<&str>) -> Option<String> {
     let tok = token?;
-    if let Some(sess) = verify_session(tok) {
+    if let Some(sess) = verify_session(Some(tok)) {
         return Some(sess.username);
     }
     if GLOBAL_CONFIG.auth_users.contains_key(tok) {
@@ -253,18 +253,29 @@ async fn list_parties(State(_state): State<AppState>, headers: HeaderMap) -> Res
 }
 
 async fn party_v1_entry(
-    headers: HeaderMap,
-    ws: Option<WebSocketUpgrade>,
+    State(state): State<AppState>,
+    req: axum::extract::Request,
 ) -> Response {
-    if let Some(ws) = ws {
-        let client_ip = headers
+    use axum::extract::FromRequestParts;
+    let is_upgrade = req
+        .headers()
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    if is_upgrade {
+        let client_ip = req
+            .headers()
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.split(',').next())
             .unwrap_or("127.0.0.1")
             .trim()
             .to_string();
-        return ws.on_upgrade(move |socket| handle_ws(socket, client_ip));
+        let (mut parts, _) = req.into_parts();
+        if let Ok(ws) = WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+            return ws.on_upgrade(move |socket| handle_ws(socket, client_ip));
+        }
     }
     Json(json!({
         "v": PARTY_PROTOCOL,

@@ -54,7 +54,7 @@ fn check_basic_webdav(headers: &HeaderMap) -> bool {
         return false;
     };
     matches!(
-        check_auth_token(&creds, Some(Permission::Webdav)),
+        check_auth_token(Some(&creds), Some(Permission::Webdav)),
         AuthTokenCheck::Ok { .. }
     )
 }
