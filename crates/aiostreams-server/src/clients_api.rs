@@ -9,7 +9,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use aiostreams_core::auth::{check_auth_token, AuthTokenCheck, Permission};
-use aiostreams_core::constants::AIOSTREAMS_VERSION;
 use aiostreams_core::crypto::generate_uuid;
 use aiostreams_core::nntp::{parse_magnet_uri, parse_nzb_xml, parse_torrent_bytes, USENET_METRICS};
 
@@ -325,7 +324,7 @@ async fn sabnzbd_api(
 pub fn qbittorrent_router() -> Router<AppState> {
     Router::new()
         .route("/api/v2/auth/login", post(qbt_login).get(qbt_login))
-        .route("/api/v2/app/version", get(|| async { (StatusCode::OK, format!("v{AIOSTREAMS_VERSION}")) }))
+        .route("/api/v2/app/version", get(|| async { (StatusCode::OK, "v4.6.5") }))
         .route("/api/v2/app/webapiVersion", get(|| async { (StatusCode::OK, "2.9.3") }))
         .route("/api/v2/app/preferences", get(qbt_prefs))
         .route("/api/v2/torrents/info", get(qbt_torrents_info))

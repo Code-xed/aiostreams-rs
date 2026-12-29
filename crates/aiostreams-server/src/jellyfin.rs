@@ -4665,7 +4665,7 @@ pub fn router() -> Router<AppState> {
         .route("/Videos/{itemId}/hls/{*rest}", get(|| async { StatusCode::NOT_IMPLEMENTED }))
         .route("/Videos/{itemId}/hls1/{*rest}", get(|| async { StatusCode::NOT_IMPLEMENTED }))
         .route(
-            "/Videos/{itemId}/{target}/Subtitles/{index}/{streamFile}",
+            "/Videos/{itemId}/{target}/Subtitles/{index}/{start}",
             get(subtitle_stream),
         )
         .route(
