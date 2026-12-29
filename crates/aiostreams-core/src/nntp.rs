@@ -620,6 +620,7 @@ pub struct NntpConn {
     reader: BufReader<Box<dyn NntpStream>>,
 }
 
+#[allow(deprecated)] // Keep ring to avoid cmake build deps in Docker builds.
 static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

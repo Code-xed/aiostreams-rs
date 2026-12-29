@@ -733,6 +733,63 @@ fn disabled_check() -> Option<Response> {
     }
 }
 
+fn user_policy_json(profile: &JfProfile) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("IsAdministrator".to_string(), json!(profile.id.is_empty()));
+    for k in [
+        "IsHidden",
+        "EnableCollectionManagement",
+        "EnableSubtitleManagement",
+        "EnableLyricManagement",
+        "IsDisabled",
+        "EnableRemoteControlOfOtherUsers",
+        "EnableLiveTvManagement",
+        "EnableAudioPlaybackTranscoding",
+        "EnableVideoPlaybackTranscoding",
+        "EnablePlaybackRemuxing",
+        "ForceRemoteSourceTranscoding",
+        "EnableContentDeletion",
+        "EnableSyncTranscoding",
+        "EnableMediaConversion",
+        "EnablePublicSharing",
+    ] {
+        m.insert(k.to_string(), json!(false));
+    }
+    for k in [
+        "EnableUserPreferenceAccess",
+        "EnableSharedDeviceControl",
+        "EnableRemoteAccess",
+        "EnableLiveTvAccess",
+        "EnableMediaPlayback",
+        "EnableContentDownloading",
+        "EnableAllDevices",
+        "EnableAllChannels",
+        "EnableAllFolders",
+    ] {
+        m.insert(k.to_string(), json!(true));
+    }
+    for k in [
+        "BlockedTags",
+        "AllowedTags",
+        "AccessSchedules",
+        "BlockUnratedItems",
+        "EnableContentDeletionFromFolders",
+        "EnabledDevices",
+        "EnabledChannels",
+        "EnabledFolders",
+    ] {
+        m.insert(k.to_string(), json!([]));
+    }
+    m.insert("InvalidLoginAttemptCount".to_string(), json!(0));
+    m.insert("LoginAttemptsBeforeLockout".to_string(), json!(-1));
+    m.insert("MaxActiveSessions".to_string(), json!(0));
+    m.insert("RemoteClientBitrateLimit".to_string(), json!(0));
+    m.insert("AuthenticationProviderId".to_string(), json!("AIOStreams"));
+    m.insert("PasswordResetProviderId".to_string(), json!("AIOStreams"));
+    m.insert("SyncPlayAccess".to_string(), json!("CreateAndJoinGroups"));
+    Value::Object(m)
+}
+
 fn user_dto(uuid: &str, _ud: &UserData, profile: &JfProfile) -> Value {
     let uid = user_id_for(uuid, &profile.id);
     let sid = server_id(uuid);
@@ -764,48 +821,7 @@ fn user_dto(uuid: &str, _ud: &UserData, profile: &JfProfile) -> Value {
             "EnableNextEpisodeAutoPlay": true,
             "CastReceiverId": Value::Null
         },
-        "Policy": {
-            "IsAdministrator": profile.id.is_empty(),
-            "IsHidden": false,
-            "EnableCollectionManagement": false,
-            "EnableSubtitleManagement": false,
-            "EnableLyricManagement": false,
-            "IsDisabled": false,
-            "BlockedTags": [],
-            "AllowedTags": [],
-            "EnableUserPreferenceAccess": true,
-            "AccessSchedules": [],
-            "BlockUnratedItems": [],
-            "EnableRemoteControlOfOtherUsers": false,
-            "EnableSharedDeviceControl": true,
-            "EnableRemoteAccess": true,
-            "EnableLiveTvManagement": false,
-            "EnableLiveTvAccess": true,
-            "EnableMediaPlayback": true,
-            "EnableAudioPlaybackTranscoding": false,
-            "EnableVideoPlaybackTranscoding": false,
-            "EnablePlaybackRemuxing": false,
-            "ForceRemoteSourceTranscoding": false,
-            "EnableContentDeletion": false,
-            "EnableContentDeletionFromFolders": [],
-            "EnableContentDownloading": true,
-            "EnableSyncTranscoding": false,
-            "EnableMediaConversion": false,
-            "EnabledDevices": [],
-            "EnableAllDevices": true,
-            "EnabledChannels": [],
-            "EnableAllChannels": true,
-            "EnabledFolders": [],
-            "EnableAllFolders": true,
-            "InvalidLoginAttemptCount": 0,
-            "LoginAttemptsBeforeLockout": -1,
-            "MaxActiveSessions": 0,
-            "EnablePublicSharing": false,
-            "RemoteClientBitrateLimit": 0,
-            "AuthenticationProviderId": "AIOStreams",
-            "PasswordResetProviderId": "AIOStreams",
-            "SyncPlayAccess": "CreateAndJoinGroups"
-        }
+        "Policy": user_policy_json(profile),
     })
 }
 
@@ -4521,7 +4537,7 @@ async fn api_web_token(
 // ============================================================================
 
 pub fn router() -> Router<AppState> {
-    let r = Router::new()
+    Router::new()
         .route("/", get(root_info))
         .route("/web", get(web_index))
         .route("/web/index.html", get(web_index))
