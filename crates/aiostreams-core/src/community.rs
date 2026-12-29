@@ -192,21 +192,18 @@ pub fn encode_pack(
     if comp.set_dictionary(&PACK_DICT).is_err() {
         return None;
     }
-    let mut compressed = Vec::with_capacity(payload.len() / 2 + 32);
+    let mut compressed = Vec::with_capacity(payload.len() + 64);
     compressed.push(PACK_FORMAT);
     let mut in_pos = 0usize;
     let in_bytes = payload.as_bytes();
     loop {
         let prev_in = comp.total_in();
-        let prev_out = comp.total_out();
         let res = comp.compress_vec(&in_bytes[in_pos..], &mut compressed, FlushCompress::Finish);
         in_pos += (comp.total_in() - prev_in) as usize;
         match res {
             Ok(Status::StreamEnd) => break,
             Ok(Status::Ok) | Ok(Status::BufError) => {
-                if comp.total_out() == prev_out && in_pos >= in_bytes.len() {
-                    compressed.reserve(1024);
-                }
+                compressed.reserve(4096);
                 if compressed.len() > MAX_INFLATED_BYTES {
                     return None;
                 }
@@ -225,15 +222,19 @@ pub fn decode_pack(pack_b64: &str) -> Option<DecodedPack> {
         return None;
     }
     let mut decomp = Decompress::new(false);
-    let mut out = Vec::with_capacity(1024);
+    if decomp.set_dictionary(&PACK_DICT).is_err() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(4096);
     let mut pos = 1usize;
     let raw = &bytes[..];
     loop {
         let prev_in = decomp.total_in();
-        match decomp.decompress_vec(&raw[pos..], &mut out, FlushDecompress::Finish) {
+        let res = decomp.decompress_vec(&raw[pos..], &mut out, FlushDecompress::Finish);
+        pos += (decomp.total_in() - prev_in) as usize;
+        match res {
             Ok(Status::StreamEnd) => break,
             Ok(Status::Ok) | Ok(Status::BufError) => {
-                pos += (decomp.total_in() - prev_in) as usize;
                 if out.len() >= MAX_INFLATED_BYTES {
                     return None;
                 }
