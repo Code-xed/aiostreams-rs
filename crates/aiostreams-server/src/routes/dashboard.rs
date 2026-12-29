@@ -1485,7 +1485,7 @@ struct AddRemoteSourceBody {
     refresh_seconds: Option<i64>,
 }
 
-async fn refresh_all_blocklist_sources(state: &AppState) -> Result<(usize, usize), ApiError> {
+pub(crate) async fn refresh_all_blocklist_sources(state: &AppState) -> Result<(usize, usize), ApiError> {
     let sources = state.db.blocklist_list_sources_urls().await?;
     let mut ok_cnt = 0;
     let mut err_cnt = 0;
@@ -2145,6 +2145,10 @@ async fn arr_put_queue_rules(
 }
 
 async fn arr_run_repairs(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    Ok(ApiResponse::ok(run_arr_repairs_once(&state).await?))
+}
+
+pub(crate) async fn run_arr_repairs_once(state: &AppState) -> Result<Value, ApiError> {
     let instances = state
         .db
         .get_kv_json("arr", "instances")
@@ -2222,7 +2226,7 @@ async fn arr_run_repairs(State(state): State<AppState>) -> Result<impl IntoRespo
             }
         }
     }
-    Ok(ApiResponse::ok(json!({ "checked": checked, "repaired": repaired })))
+    Ok(json!({ "checked": checked, "repaired": repaired }))
 }
 
 // ============================================================================
@@ -2291,9 +2295,22 @@ async fn engine_library(
     Ok(ApiResponse::ok(res))
 }
 
-async fn engine_library_stream() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let pending = stream::pending::<Result<Event, Infallible>>();
-    Sse::new(pending).keep_alive(
+async fn engine_library_stream(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let ticks = stream::unfold((state, true), |(st, first)| async move {
+        if !first {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        let payload = st
+            .db
+            .engine_library_list(None, Vec::new(), None, None, None, 50, 0)
+            .await
+            .unwrap_or_else(|_| json!({ "items": [], "total": 0 }));
+        let ev = Event::default().data(payload.to_string());
+        Some((Ok(ev), (st, false)))
+    });
+    Sse::new(ticks).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("hb"),
@@ -2459,12 +2476,17 @@ async fn usenet_live(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn usenet_live_sse(State(state): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let mut payload = build_usenet_live(&state).await;
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("tickMs".to_string(), json!(1500));
-    }
-    let frame = Event::default().data(payload.to_string());
-    let ticks = stream::once(async move { Ok(frame) }).chain(stream::pending());
+    let ticks = stream::unfold((state, true), |(st, first)| async move {
+        if !first {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        let mut payload = build_usenet_live(&st).await;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("tickMs".to_string(), json!(1500));
+        }
+        let ev = Event::default().data(payload.to_string());
+        Some((Ok(ev), (st, false)))
+    });
     Sse::new(ticks).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
@@ -2569,7 +2591,7 @@ async fn usenet_speedtest_provider(
         .as_array()
         .and_then(|arr| arr.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id.as_str())))
     {
-        return ApiResponse::ok(aiostreams_core::nntp::test_nntp_provider(provider).await);
+        return ApiResponse::ok(aiostreams_core::nntp::speedtest_nntp_provider(provider).await);
     }
     ApiResponse::ok(json!({ "ok": false, "error": "Provider not found" }))
 }

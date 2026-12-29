@@ -3317,6 +3317,26 @@ impl Database {
         .await
     }
 
+    pub async fn engine_library_prune_unkept(&self, max_age_secs: i64) -> Result<usize, ApiError> {
+        let cutoff = Utc::now().timestamp_millis() - max_age_secs.max(60) * 1000;
+        self.run_db(move |c| {
+            let _ = c.execute(
+                "DELETE FROM engine_library_files
+                 WHERE (kind, job_id) IN (
+                    SELECT kind, id FROM engine_library
+                    WHERE kept = 0 AND protected = 0 AND last_used_at < ?1
+                 )",
+                params![cutoff],
+            );
+            c.execute(
+                "DELETE FROM engine_library WHERE kept = 0 AND protected = 0 AND last_used_at < ?1",
+                params![cutoff],
+            )
+            .map_err(db_err)
+        })
+        .await
+    }
+
     pub async fn engine_library_get_files(
         &self,
         kind: &str,

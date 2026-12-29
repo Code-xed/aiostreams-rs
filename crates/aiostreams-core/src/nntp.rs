@@ -51,6 +51,8 @@ pub struct TorrentFileInfo {
     pub path: String,
     pub name: String,
     pub size: u64,
+    #[serde(default)]
+    pub offset: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +62,12 @@ pub struct ParsedTorrent {
     pub name: String,
     pub total_bytes: u64,
     pub is_private: bool,
+    #[serde(default)]
+    pub piece_length: u64,
+    #[serde(default)]
+    pub pieces_hex: String,
+    #[serde(default)]
+    pub trackers: Vec<String>,
     pub files: Vec<TorrentFileInfo>,
 }
 
@@ -537,6 +545,36 @@ pub fn parse_torrent_bytes(bytes: &[u8]) -> Result<ParsedTorrent, ApiError> {
         _ => info_hash.clone(),
     };
     let is_private = matches!(dict_get(&info, b"private"), Some(Bencode::Int(1)));
+    let piece_length = match dict_get(&info, b"piece length") {
+        Some(Bencode::Int(n)) if *n > 0 => *n as u64,
+        _ => 262_144,
+    };
+    let pieces_hex = match dict_get(&info, b"pieces") {
+        Some(Bencode::Bytes(b)) => hex::encode(b),
+        _ => String::new(),
+    };
+
+    let mut trackers = Vec::new();
+    if let Some(Bencode::Bytes(ann)) = dict_get(&root, b"announce") {
+        let u = String::from_utf8_lossy(ann).trim().to_string();
+        if !u.is_empty() {
+            trackers.push(u);
+        }
+    }
+    if let Some(Bencode::List(tiers)) = dict_get(&root, b"announce-list") {
+        for tier in tiers {
+            if let Bencode::List(urls) = tier {
+                for u in urls {
+                    if let Bencode::Bytes(b) = u {
+                        let s = String::from_utf8_lossy(b).trim().to_string();
+                        if !s.is_empty() && !trackers.contains(&s) {
+                            trackers.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
@@ -559,11 +597,13 @@ pub fn parse_torrent_bytes(bytes: &[u8]) -> Result<ParsedTorrent, ApiError> {
                 };
                 let rel_path = parts.join("/");
                 let fname = parts.last().cloned().unwrap_or_else(|| name.clone());
+                let file_offset = total_bytes;
                 total_bytes += sz;
                 files.push(TorrentFileInfo {
                     path: rel_path,
                     name: fname,
                     size: sz,
+                    offset: file_offset,
                 });
             }
         }
@@ -574,6 +614,7 @@ pub fn parse_torrent_bytes(bytes: &[u8]) -> Result<ParsedTorrent, ApiError> {
             path: name.clone(),
             name: name.clone(),
             size: sz,
+            offset: 0,
         });
     }
 
@@ -582,8 +623,26 @@ pub fn parse_torrent_bytes(bytes: &[u8]) -> Result<ParsedTorrent, ApiError> {
         name,
         total_bytes,
         is_private,
+        piece_length,
+        pieces_hex,
+        trackers,
         files,
     })
+}
+
+pub fn parse_magnet_trackers(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(url) = reqwest::Url::parse(input.trim()) {
+        for (k, v) in url.query_pairs() {
+            if k == "tr" {
+                let tr = v.trim().to_string();
+                if !tr.is_empty() && !out.contains(&tr) {
+                    out.push(tr);
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn parse_magnet_uri(input: &str) -> Option<(String, Option<String>)> {
@@ -814,6 +873,393 @@ pub async fn test_nntp_provider(provider: &Value) -> Value {
     }
 }
 
+pub async fn speedtest_nntp_provider(provider: &Value) -> Value {
+    let host = provider.get("host").and_then(|v| v.as_str()).unwrap_or("");
+    let port = provider.get("port").and_then(|v| v.as_u64()).unwrap_or(563) as u16;
+    let tls = provider
+        .get("tls")
+        .or_else(|| provider.get("ssl"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(port == 563);
+    let user = provider
+        .get("username")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let pass = provider
+        .get("password")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && *s != "__stored__");
+    if host.is_empty() {
+        return json!({ "ok": false, "error": "host is required" });
+    }
+    let started = Instant::now();
+    match NntpConn::connect(host, port, tls, user, pass).await {
+        Ok((mut conn, greeting)) => {
+            let connect_ms = started.elapsed().as_millis() as u64;
+            let cmd_start = Instant::now();
+            let _ = conn.command("CAPABILITIES").await;
+            let _ = conn.command("DATE").await;
+            let cmd_ms = cmd_start.elapsed().as_millis() as u64;
+            conn.quit().await;
+            json!({
+                "ok": true,
+                "latencyMs": connect_ms,
+                "commandLatencyMs": cmd_ms,
+                "greeting": greeting,
+            })
+        }
+        Err(err) => json!({ "ok": false, "error": err }),
+    }
+}
+
+pub async fn fetch_nzb_range(
+    segments: &[NzbSegment],
+    providers: &[Value],
+    start: u64,
+    end_inclusive: u64,
+) -> Result<Vec<u8>, String> {
+    if segments.is_empty() {
+        return Err("No NZB segments available".to_string());
+    }
+    if start > end_inclusive {
+        return Ok(Vec::new());
+    }
+
+    // Collect overlapping segments cleanly
+    let mut offset = 0u64;
+    let mut needed: Vec<(&NzbSegment, u64, u64)> = Vec::new();
+    for seg in segments {
+        let seg_start = offset;
+        let seg_end = offset.saturating_add(seg.bytes);
+        offset = seg_end;
+        if seg.bytes == 0 || seg_end <= start || seg_start > end_inclusive {
+            continue;
+        }
+        let local_start = start.saturating_sub(seg_start);
+        let local_end = (end_inclusive + 1).min(seg_end).saturating_sub(seg_start);
+        if local_start < local_end {
+            needed.push((seg, local_start, local_end));
+        }
+    }
+    if needed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let active_providers: Vec<&Value> = providers
+        .iter()
+        .filter(|p| p.get("enabled").and_then(|v| v.as_bool()) != Some(false))
+        .filter(|p| !p.get("host").and_then(|v| v.as_str()).unwrap_or("").is_empty())
+        .collect();
+    if active_providers.is_empty() {
+        return Err("No enabled NNTP providers configured".to_string());
+    }
+
+    let mut last_err = String::from("NNTP fetch failed");
+    for prov in active_providers {
+        let host = prov.get("host").and_then(|v| v.as_str()).unwrap_or("");
+        let port = prov.get("port").and_then(|v| v.as_u64()).unwrap_or(563) as u16;
+        let tls = prov
+            .get("tls")
+            .or_else(|| prov.get("ssl"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(port == 563);
+        let user = prov.get("username").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        let pass = prov
+            .get("password")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && *s != "__stored__");
+
+        match NntpConn::connect(host, port, tls, user, pass).await {
+            Ok((mut conn, _)) => {
+                let mut assembled = Vec::with_capacity((end_inclusive - start + 1) as usize);
+                let mut ok = true;
+                for (seg, lstart, lend) in &needed {
+                    match conn.fetch_body_decoded(&seg.message_id).await {
+                        Ok(Some(bytes)) => {
+                            let s = (*lstart as usize).min(bytes.len());
+                            let e = (*lend as usize).min(bytes.len());
+                            assembled.extend_from_slice(&bytes[s..e]);
+                        }
+                        Ok(None) => {
+                            last_err = format!("Missing article {}", seg.message_id);
+                            ok = false;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e;
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                conn.quit().await;
+                if ok {
+                    return Ok(assembled);
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+
+    Err(last_err)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentStreamMeta {
+    pub info_hash: String,
+    pub piece_length: u64,
+    pub file_offset: u64,
+    pub file_size: u64,
+    #[serde(default)]
+    pub trackers: Vec<String>,
+    #[serde(default)]
+    pub pieces_hex: String,
+}
+
+fn percent_encode_bytes(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len() * 3);
+    for &b in raw {
+        out.push('%');
+        out.push_str(&format!("{b:02X}"));
+    }
+    out
+}
+
+async fn scrape_http_peers(
+    http: &reqwest::Client,
+    tracker: &str,
+    info_hash_bytes: &[u8; 20],
+    left: u64,
+) -> Vec<(String, u16)> {
+    if !tracker.starts_with("http://") && !tracker.starts_with("https://") {
+        return Vec::new();
+    }
+    let sep = if tracker.contains('?') { '&' } else { '?' };
+    let enc_hash = percent_encode_bytes(info_hash_bytes);
+    let peer_id = b"-AR2393-000000000001";
+    let url = format!(
+        "{tracker}{sep}info_hash={enc_hash}&peer_id={}&port=6881&uploaded=0&downloaded=0&left={left}&compact=1&numwant=15",
+        percent_encode_bytes(peer_id)
+    );
+    let Ok(resp) = http.get(&url).timeout(Duration::from_secs(6)).send().await else {
+        return Vec::new();
+    };
+    let Ok(body) = resp.bytes().await else {
+        return Vec::new();
+    };
+    let mut pos = 0usize;
+    let Some((Bencode::Dict(dict), _, _)) = parse_bencode(&body, &mut pos) else {
+        return Vec::new();
+    };
+    let mut peers = Vec::new();
+    match dict_get(&dict, b"peers") {
+        Some(Bencode::Bytes(compact)) => {
+            for chunk in compact.as_chunks::<6>().0 {
+                let ip = format!("{}.{}.{}.{}", chunk[0], chunk[1], chunk[2], chunk[3]);
+                let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+                if port > 0 {
+                    peers.push((ip, port));
+                }
+            }
+        }
+        Some(Bencode::List(list)) => {
+            for entry in list {
+                if let Bencode::Dict(pd) = entry {
+                    if let (Some(Bencode::Bytes(ip_b)), Some(Bencode::Int(pt))) =
+                        (dict_get(pd, b"ip"), dict_get(pd, b"port"))
+                    {
+                        if *pt > 0 && *pt <= 65535 {
+                            peers.push((String::from_utf8_lossy(ip_b).into_owned(), *pt as u16));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    peers
+}
+
+async fn download_piece_from_peer(
+    host: &str,
+    port: u16,
+    info_hash: &[u8; 20],
+    piece_index: u32,
+    piece_len: u32,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+    let mut sock = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| "Peer connect timeout".to_string())?
+        .map_err(|e| format!("Peer connect error: {e}"))?;
+
+    let mut handshake = [0u8; 68];
+    handshake[0] = 19;
+    handshake[1..20].copy_from_slice(b"BitTorrent protocol");
+    handshake[28..48].copy_from_slice(info_hash);
+    handshake[48..68].copy_from_slice(b"-AR2393-000000000001");
+    sock.write_all(&handshake)
+        .await
+        .map_err(|e| format!("Handshake write failed: {e}"))?;
+
+    let mut peer_hs = [0u8; 68];
+    tokio::time::timeout(Duration::from_secs(5), sock.read_exact(&mut peer_hs))
+        .await
+        .map_err(|_| "Handshake read timeout".to_string())?
+        .map_err(|e| format!("Handshake read failed: {e}"))?;
+    if &peer_hs[28..48] != info_hash {
+        return Err("Peer info_hash mismatch".to_string());
+    }
+
+    // Send Interested (len=1, id=2)
+    sock.write_all(&[0, 0, 0, 1, 2])
+        .await
+        .map_err(|e| format!("Interested write failed: {e}"))?;
+
+    let mut unchoked = false;
+    let mut out = vec![0u8; piece_len as usize];
+    let mut received = vec![false; (piece_len as usize).div_ceil(16_384)];
+    let mut requested = false;
+
+    for _ in 0..512 {
+        if received.iter().all(|&r| r) {
+            return Ok(out);
+        }
+        let mut len_buf = [0u8; 4];
+        if tokio::time::timeout(Duration::from_secs(8), sock.read_exact(&mut len_buf))
+            .await
+            .map_err(|_| "Peer frame timeout".to_string())?
+            .map_err(|e| format!("Peer frame error: {e}"))
+            .is_err()
+        {
+            break;
+        }
+        let msg_len = u32::from_be_bytes(len_buf) as usize;
+        if msg_len == 0 {
+            continue;
+        }
+        if msg_len > 256 * 1024 {
+            return Err("Peer message too large".to_string());
+        }
+        let mut msg = vec![0u8; msg_len];
+        tokio::time::timeout(Duration::from_secs(8), sock.read_exact(&mut msg))
+            .await
+            .map_err(|_| "Peer payload timeout".to_string())?
+            .map_err(|e| format!("Peer payload error: {e}"))?;
+
+        match msg[0] {
+            1 => {
+                unchoked = true;
+            }
+            0 => unchoked = false,
+            7 if msg.len() >= 9 => {
+                let p_idx = u32::from_be_bytes([msg[1], msg[2], msg[3], msg[4]]);
+                let begin = u32::from_be_bytes([msg[5], msg[6], msg[7], msg[8]]) as usize;
+                let data = &msg[9..];
+                if p_idx == piece_index && begin + data.len() <= out.len() {
+                    out[begin..begin + data.len()].copy_from_slice(data);
+                    let blk = begin / 16_384;
+                    if blk < received.len() {
+                        received[blk] = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if unchoked && !requested {
+            requested = true;
+            let mut offset = 0u32;
+            while offset < piece_len {
+                let blk_len = (piece_len - offset).min(16_384);
+                let mut req = [0u8; 17];
+                req[0..4].copy_from_slice(&13u32.to_be_bytes());
+                req[4] = 6;
+                req[5..9].copy_from_slice(&piece_index.to_be_bytes());
+                req[9..13].copy_from_slice(&offset.to_be_bytes());
+                req[13..17].copy_from_slice(&blk_len.to_be_bytes());
+                sock.write_all(&req)
+                    .await
+                    .map_err(|e| format!("Request block error: {e}"))?;
+                offset += blk_len;
+            }
+        }
+    }
+
+    if received.iter().all(|&r| r) {
+        Ok(out)
+    } else {
+        Err("Incomplete piece from peer".to_string())
+    }
+}
+
+pub async fn fetch_torrent_range(
+    http: &reqwest::Client,
+    meta: &TorrentStreamMeta,
+    start: u64,
+    end_inclusive: u64,
+) -> Result<Vec<u8>, String> {
+    if meta.piece_length == 0 || meta.trackers.is_empty() {
+        return Err("Torrent lacks piece_length or HTTP tracker metadata".to_string());
+    }
+    let hash_bytes_vec = hex::decode(&meta.info_hash).map_err(|_| "Invalid info_hash hex".to_string())?;
+    if hash_bytes_vec.len() != 20 {
+        return Err("Invalid 20-byte info_hash".to_string());
+    }
+    let mut info_hash = [0u8; 20];
+    info_hash.copy_from_slice(&hash_bytes_vec);
+
+    let mut peers = Vec::new();
+    for tr in meta.trackers.iter().take(5) {
+        let mut found = scrape_http_peers(http, tr, &info_hash, meta.file_size).await;
+        peers.append(&mut found);
+        if !peers.is_empty() {
+            break;
+        }
+    }
+    if peers.is_empty() {
+        return Err("No BitTorrent peers available from trackers".to_string());
+    }
+
+    let abs_start = meta.file_offset.saturating_add(start);
+    let abs_end = meta.file_offset.saturating_add(end_inclusive);
+    let first_piece = (abs_start / meta.piece_length) as u32;
+    let last_piece = (abs_end / meta.piece_length) as u32;
+    let mut assembled = Vec::with_capacity((end_inclusive - start + 1) as usize);
+
+    for pidx in first_piece..=last_piece {
+        let p_start = (pidx as u64) * meta.piece_length;
+        let p_len = meta.piece_length as u32;
+        let mut piece_data: Option<Vec<u8>> = None;
+        for (ip, port) in peers.iter().take(4) {
+            if let Ok(buf) = download_piece_from_peer(ip, *port, &info_hash, pidx, p_len).await {
+                let hex_off = (pidx as usize) * 40;
+                if meta.pieces_hex.len() >= hex_off + 40 {
+                    let expected = &meta.pieces_hex[hex_off..hex_off + 40];
+                    if hex::encode(sha1_digest(&buf)) != expected {
+                        continue;
+                    }
+                }
+                piece_data = Some(buf);
+                break;
+            }
+        }
+        let Some(pbuf) = piece_data else {
+            return Err(format!("Failed to download piece {pidx} from peers"));
+        };
+        let slice_start = abs_start.saturating_sub(p_start) as usize;
+        let slice_end = (abs_end + 1)
+            .min(p_start + meta.piece_length)
+            .saturating_sub(p_start) as usize;
+        if slice_start < slice_end && slice_end <= pbuf.len() {
+            assembled.extend_from_slice(&pbuf[slice_start..slice_end]);
+        }
+    }
+
+    Ok(assembled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,5 +1297,10 @@ mod tests {
         let (h, dn) = parse_magnet_uri(mag).expect("magnet");
         assert_eq!(h, "0123456789abcdef0123456789abcdef01234567");
         assert_eq!(dn.as_deref(), Some("Sample Movie"));
+        let mag_tr = "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&tr=https://tracker.example/announce";
+        assert_eq!(
+            parse_magnet_trackers(mag_tr),
+            vec!["https://tracker.example/announce".to_string()]
+        );
     }
 }

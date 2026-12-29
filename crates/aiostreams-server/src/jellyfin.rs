@@ -16,11 +16,16 @@ use urlencoding::{decode as url_decode, encode as url_encode};
 use aiostreams_core::constants::AIOSTREAMS_VERSION;
 use aiostreams_core::crypto::{
     encrypt_string, from_url_safe_base64, generate_uuid, get_simple_text_hash, hmac_sha256_hex,
-    to_url_safe_base64,
+    to_url_safe_base64, IdParser, IdType,
 };
-use aiostreams_core::models::{ManifestCatalog, Meta, MetaPreview, ParsedStream};
+use aiostreams_core::metadata::MetadataService;
+use aiostreams_core::models::{ManifestCatalog, Meta, MetaPreview, MetaVideo, ParsedStream};
 use aiostreams_core::sync_group::{
     GroupEvent, GroupRequest, QueueItemInput, RepeatMode, ShuffleMode, SyncGroup,
+};
+use aiostreams_core::watch_state::{
+    dispatch_rating, dispatch_scrobble, dispatch_watched, tracker_sinks_for_user, ScrobbleAction,
+    ScrobbleMedia,
 };
 use aiostreams_core::{
     AioStreams, AioStreamsOptions, ApiError, ErrorCode, UserData, GLOBAL_CONFIG,
@@ -201,6 +206,7 @@ struct JellyfinStore {
     sync_groups: Mutex<HashMap<String, SyncPlayGroupEntry>>,
     stream_memos: Mutex<HashMap<String, StreamMemo>>,
     items: Mutex<HashMap<String, CachedDescriptor>>,
+    segments_cache: Mutex<HashMap<String, (i64, Vec<Value>)>>,
     scope_sockets: Mutex<HashMap<String, ScopeSocketList>>,
     client_sockets: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<String>>>>,
 }
@@ -2763,8 +2769,246 @@ async fn item_detail(
     Json(dto).into_response()
 }
 
-async fn item_similar() -> impl IntoResponse {
-    Json(json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": 0 }))
+fn episode_descriptor_from_video(sdesc: &CachedDescriptor, v: MetaVideo) -> CachedDescriptor {
+    let s_num = v.season.map(|x| x as i64).unwrap_or(1);
+    let e_num = v.episode.map(|x| x as i64).unwrap_or(1);
+    let ep_id = encode_item_id("ep", &v.id);
+    CachedDescriptor {
+        item_id: ep_id,
+        stremio_id: v.id,
+        media_type: "series".to_string(),
+        name: v.title.or(v.name).unwrap_or_else(|| format!("Episode {e_num}")),
+        overview: v.overview,
+        year: sdesc.year,
+        rating: sdesc.rating,
+        genres: sdesc.genres.clone(),
+        runtime_ms: sdesc.runtime_ms,
+        poster: v.thumbnail.or_else(|| sdesc.poster.clone()),
+        backdrop: sdesc.backdrop.clone(),
+        logo: sdesc.logo.clone(),
+        series_id: Some(sdesc.item_id.clone()),
+        series_name: Some(sdesc.name.clone()),
+        season_number: Some(s_num),
+        episode_number: Some(e_num),
+        parent_id: None,
+        is_live: false,
+    }
+}
+
+async fn shows_next_up(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let ctx = match resolve_context_required(&state, &headers, &query, uri.path()).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (start, limit) = parse_pagination(&query);
+    let series_filter = query.get("SeriesId").or_else(|| query.get("seriesId")).cloned();
+    let watch = load_watch_map(&state, &ctx.scope_key).await;
+    let mut series_ids: HashSet<String> = HashSet::new();
+    for (id, w) in &watch {
+        if w.played || w.playback_position_ticks > 0 {
+            if let Some(d) = lookup_cached_item(id) {
+                let sid = d.series_id.unwrap_or_else(|| {
+                    if d.media_type == "series" {
+                        d.item_id.clone()
+                    } else {
+                        String::new()
+                    }
+                });
+                if !sid.is_empty() && series_filter.as_deref().is_none_or(|f| f == sid) {
+                    series_ids.insert(sid);
+                }
+            }
+        }
+    }
+    if let Some(ref sf) = series_filter {
+        series_ids.insert(sf.clone());
+    }
+    let Ok(engine) = init_engine(&ctx).await else {
+        return Json(json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": start })).into_response();
+    };
+    let now_rfc = Utc::now().to_rfc3339();
+    let mut candidates = Vec::new();
+    for sid in series_ids.into_iter().take(12) {
+        let Some(sdesc) = resolve_descriptor_for_id(&ctx, &sid).await else {
+            continue;
+        };
+        let Ok(meta) = engine.get_meta("series", &sdesc.stremio_id).await else {
+            continue;
+        };
+        let mut videos = meta.videos.unwrap_or_default();
+        videos.sort_by_key(|v| (v.season.unwrap_or(0), v.episode.unwrap_or(0)));
+        if let Some(next_v) = videos.into_iter().find(|v| {
+            let epid = encode_item_id("ep", &v.id);
+            let is_done = watch.get(&epid).map(|w| w.played).unwrap_or(false);
+            let aired = v.released.as_deref().is_none_or(|r| r <= now_rfc.as_str());
+            !is_done && aired && v.season.unwrap_or(1) > 0
+        }) {
+            let desc = episode_descriptor_from_video(&sdesc, next_v);
+            cache_item(desc.clone());
+            candidates.push(item_dto_from_desc(&desc, &ctx, &watch));
+        }
+    }
+    let total = candidates.len();
+    let items: Vec<Value> = candidates.into_iter().skip(start).take(limit).collect();
+    Json(json!({ "Items": items, "TotalRecordCount": total, "StartIndex": start })).into_response()
+}
+
+async fn shows_upcoming(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let ctx = match resolve_context_required(&state, &headers, &query, uri.path()).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (start, limit) = parse_pagination(&query);
+    let watch = load_watch_map(&state, &ctx.scope_key).await;
+    let Ok(engine) = init_engine(&ctx).await else {
+        return Json(json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": start })).into_response();
+    };
+    let days = env_u64_default("JELLYFIN_UPCOMING_DAYS", 90).min(365) as i64;
+    let now_rfc = Utc::now().to_rfc3339();
+    let max_rfc = (Utc::now() + chrono::Duration::days(days)).to_rfc3339();
+    let mut series_ids: HashSet<String> = HashSet::new();
+    for id in watch.keys() {
+        if let Some(d) = lookup_cached_item(id) {
+            if let Some(sid) = d.series_id {
+                series_ids.insert(sid);
+            } else if d.media_type == "series" {
+                series_ids.insert(d.item_id);
+            }
+        }
+    }
+    let mut items = Vec::new();
+    for sid in series_ids.into_iter().take(10) {
+        let Some(sdesc) = resolve_descriptor_for_id(&ctx, &sid).await else {
+            continue;
+        };
+        if let Ok(meta) = engine.get_meta("series", &sdesc.stremio_id).await {
+            for v in meta.videos.unwrap_or_default() {
+                if let Some(ref rel) = v.released {
+                    if rel.as_str() > now_rfc.as_str() && rel.as_str() <= max_rfc.as_str() {
+                        let desc = episode_descriptor_from_video(&sdesc, v);
+                        cache_item(desc.clone());
+                        items.push(item_dto_from_desc(&desc, &ctx, &watch));
+                    }
+                }
+            }
+        }
+    }
+    let total = items.len();
+    let page: Vec<Value> = items.into_iter().skip(start).take(limit).collect();
+    Json(json!({ "Items": page, "TotalRecordCount": total, "StartIndex": start })).into_response()
+}
+
+async fn item_similar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    OriginalUri(uri): OriginalUri,
+    Path(item_id): Path<String>,
+) -> Response {
+    let ctx = match resolve_context_required(&state, &headers, &query, uri.path()).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (_, limit) = parse_pagination(&query);
+    let watch = load_watch_map(&state, &ctx.scope_key).await;
+    let target = resolve_descriptor_for_id(&ctx, &item_id).await;
+    let target_genre = target.as_ref().and_then(|d| d.genres.first().cloned());
+    let target_type = target.as_ref().map(|d| d.media_type.clone()).unwrap_or_else(|| "movie".to_string());
+    let Ok(engine) = init_engine(&ctx).await else {
+        return Json(json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": 0 })).into_response();
+    };
+    let extras = target_genre.as_ref().map(|g| format!("genre={}", url_encode(g)));
+    let mut out = Vec::new();
+    for cat in filter_catalogs(&engine).iter().filter(|c| c.catalog_type == target_type).take(2) {
+        for d in fetch_catalog_descriptors(&engine, cat, extras.as_deref()).await {
+            if d.item_id != item_id {
+                out.push(item_dto_from_desc(&d, &ctx, &watch));
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    let total = out.len();
+    Json(json!({ "Items": out, "TotalRecordCount": total, "StartIndex": 0 })).into_response()
+}
+
+async fn movies_recommendations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let ctx = match resolve_context_required(&state, &headers, &query, uri.path()).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let watch = load_watch_map(&state, &ctx.scope_key).await;
+    let Ok(engine) = init_engine(&ctx).await else {
+        return Json(json!([])).into_response();
+    };
+    let mut movie_items = Vec::new();
+    for cat in filter_catalogs(&engine).iter().filter(|c| c.catalog_type == "movie").take(2) {
+        for d in fetch_catalog_descriptors(&engine, cat, None).await.into_iter().take(8) {
+            movie_items.push(item_dto_from_desc(&d, &ctx, &watch));
+        }
+    }
+    if movie_items.is_empty() {
+        return Json(json!([])).into_response();
+    }
+    Json(json!([{
+        "CategoryId": "popular",
+        "RecommendationType": "SimilarToRecentlyPlayed",
+        "Items": movie_items,
+    }]))
+    .into_response()
+}
+
+async fn genre_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    OriginalUri(uri): OriginalUri,
+    Path(name): Path<String>,
+) -> Response {
+    let ctx = match resolve_context_required(&state, &headers, &query, uri.path()).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let (start, limit) = parse_pagination(&query);
+    let watch = load_watch_map(&state, &ctx.scope_key).await;
+    let Ok(engine) = init_engine(&ctx).await else {
+        return Json(json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": start })).into_response();
+    };
+    let extras = format!("genre={}", url_encode(&name));
+    let mut out = Vec::new();
+    for cat in filter_catalogs(&engine).iter().take(4) {
+        for d in fetch_catalog_descriptors(&engine, cat, Some(&extras)).await {
+            out.push(item_dto_from_desc(&d, &ctx, &watch));
+        }
+    }
+    let total = out.len();
+    let page: Vec<Value> = out.into_iter().skip(start).take(limit).collect();
+    Json(json!({ "Items": page, "TotalRecordCount": total, "StartIndex": start })).into_response()
+}
+
+async fn livetv_programs_recommended(
+    state: State<AppState>,
+    headers: HeaderMap,
+    query: Query<HashMap<String, String>>,
+    uri: OriginalUri,
+) -> Response {
+    livetv_channels(state, headers, query, uri).await
 }
 
 async fn search_hints(
@@ -3105,6 +3349,209 @@ async fn subtitle_stream_with_start(
     subtitle_stream(state, headers, query, uri, Path((item_id, msid, index_str, file))).await
 }
 
+fn segs_timeout_secs() -> u64 {
+    env_u64_default("JELLYFIN_SEGMENTS_TIMEOUT", 5).clamp(1, 30)
+}
+
+fn segs_ttl_secs() -> i64 {
+    env_u64_default("JELLYFIN_SEGMENTS_TTL", 7 * 24 * 3600) as i64
+}
+
+fn segs_negative_ttl_secs() -> i64 {
+    env_u64_default("JELLYFIN_SEGMENTS_NEGATIVE_TTL", 24 * 3600) as i64
+}
+
+async fn query_introdb(
+    http: &reqwest::Client,
+    imdb: &str,
+    season: Option<i64>,
+    episode: Option<i64>,
+    timeout_s: u64,
+) -> Vec<(String, f64, f64)> {
+    if !imdb.starts_with("tt") {
+        return Vec::new();
+    }
+    let url = if let (Some(s), Some(e)) = (season, episode) {
+        format!("https://api.introdb.app/segments?imdb_id={imdb}&season={s}&episode={e}")
+    } else {
+        format!("https://api.introdb.app/segments?imdb_id={imdb}")
+    };
+    let mut out = Vec::new();
+    if let Ok(resp) = http.get(&url).timeout(std::time::Duration::from_secs(timeout_s)).send().await {
+        if let Ok(data) = resp.json::<Value>().await {
+            for (k, jf) in [("intro", "Intro"), ("recap", "Recap"), ("outro", "Outro")] {
+                if let Some(seg) = data.get(k).and_then(|v| v.as_object()) {
+                    let s = seg.get("start_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let e = seg.get("end_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    if e > s {
+                        out.push((jf.to_string(), s, e));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn query_aniskip(
+    http: &reqwest::Client,
+    mal_id: Option<u64>,
+    episode: Option<i64>,
+    runtime_ms: Option<f64>,
+    timeout_s: u64,
+) -> Vec<(String, f64, f64)> {
+    let (Some(mal), Some(ep)) = (mal_id, episode) else {
+        return Vec::new();
+    };
+    let ep_len = runtime_ms.map(|ms| (ms / 1000.0).round() as u64).unwrap_or(0);
+    let url = format!(
+        "https://api.aniskip.com/v2/skip-times/{mal}/{ep}?types=op&types=ed&types=recap&types=mixed-op&types=mixed-ed&episodeLength={ep_len}"
+    );
+    let mut out = Vec::new();
+    if let Ok(resp) = http.get(&url).timeout(std::time::Duration::from_secs(timeout_s)).send().await {
+        if let Ok(data) = resp.json::<Value>().await {
+            for row in data.get("results").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                let stype = row.get("skipType").and_then(|v| v.as_str()).unwrap_or("");
+                let jf = match stype {
+                    "op" | "mixed-op" => "Intro",
+                    "ed" | "mixed-ed" => "Outro",
+                    "recap" => "Recap",
+                    _ => continue,
+                };
+                if let Some(iv) = row.get("interval").and_then(|v| v.as_object()) {
+                    let s = iv.get("startTime").and_then(|v| v.as_f64()).unwrap_or(0.0) * 1000.0;
+                    let e = iv.get("endTime").and_then(|v| v.as_f64()).unwrap_or(0.0) * 1000.0;
+                    if e > s && !out.iter().any(|(t, _, _)| t == jf) {
+                        out.push((jf.to_string(), s, e));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn query_animeskip(
+    http: &reqwest::Client,
+    anilist_id: Option<u64>,
+    episode: Option<i64>,
+    timeout_s: u64,
+) -> Vec<(String, f64, f64)> {
+    let client_id = env_str("JELLYFIN_SEGMENTS_ANIME_SKIP_CLIENT_ID", "");
+    let (Some(aid), Some(ep)) = (anilist_id, episode) else {
+        return Vec::new();
+    };
+    if client_id.is_empty() {
+        return Vec::new();
+    }
+    let q_show = "query($id: String!) { findShowsByExternalId(service: ANILIST, serviceId: $id) { id } }";
+    let Ok(r1) = http
+        .post("https://api.anime-skip.com/graphql")
+        .header("X-Client-ID", &client_id)
+        .json(&json!({ "query": q_show, "variables": { "id": aid.to_string() } }))
+        .timeout(std::time::Duration::from_secs(timeout_s))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(d1) = r1.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(show_id) = d1["data"]["findShowsByExternalId"][0]["id"].as_str().map(str::to_string) else {
+        return Vec::new();
+    };
+    let q_eps = "query($id: ID!) { findEpisodesByShowId(showId: $id) { number baseDuration timestamps { at type { name } } } }";
+    let Ok(r2) = http
+        .post("https://api.anime-skip.com/graphql")
+        .header("X-Client-ID", &client_id)
+        .json(&json!({ "query": q_eps, "variables": { "id": show_id } }))
+        .timeout(std::time::Duration::from_secs(timeout_s))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(d2) = r2.json::<Value>().await else {
+        return Vec::new();
+    };
+    let ep_str = ep.to_string();
+    let mut out = Vec::new();
+    for eobj in d2["data"]["findEpisodesByShowId"].as_array().cloned().unwrap_or_default() {
+        if eobj.get("number").and_then(|v| v.as_str()) != Some(ep_str.as_str()) {
+            continue;
+        }
+        let base_dur_ms = eobj.get("baseDuration").and_then(|v| v.as_f64()).unwrap_or(1440.0) * 1000.0;
+        let ts_arr = eobj.get("timestamps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for (idx, ts) in ts_arr.iter().enumerate() {
+            let tname = ts["type"]["name"].as_str().unwrap_or("").to_ascii_lowercase();
+            let jf = match tname.as_str() {
+                "intro" | "new intro" | "mixed intro" => "Intro",
+                "recap" => "Recap",
+                "credits" | "new credits" | "mixed credits" => "Outro",
+                _ => continue,
+            };
+            let start_ms = ts.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0) * 1000.0;
+            let end_ms = ts_arr
+                .get(idx + 1)
+                .and_then(|n| n.get("at"))
+                .and_then(|v| v.as_f64())
+                .map(|x| x * 1000.0)
+                .unwrap_or(base_dur_ms);
+            if end_ms > start_ms {
+                out.push((jf.to_string(), start_ms, end_ms));
+            }
+        }
+        break;
+    }
+    out
+}
+
+async fn query_pmdb(
+    http: &reqwest::Client,
+    api_key: &str,
+    tmdb_id: Option<u64>,
+    desc: &CachedDescriptor,
+    timeout_s: u64,
+) -> Vec<(String, f64, f64)> {
+    let Some(tid) = tmdb_id else {
+        return Vec::new();
+    };
+    if api_key.is_empty() {
+        return Vec::new();
+    }
+    let is_movie = desc.media_type == "movie" && desc.episode_number.is_none();
+    let mtype = if is_movie { "movie" } else { "tv" };
+    let mut url = format!("https://publicmetadb.com/api/external/skips?tmdb_id={tid}&media_type={mtype}");
+    if let (Some(s), Some(e)) = (desc.season_number, desc.episode_number) {
+        url.push_str(&format!("&season={s}&episode={e}"));
+    }
+    let mut out = Vec::new();
+    if let Ok(resp) = http
+        .get(&url)
+        .bearer_auth(api_key)
+        .timeout(std::time::Duration::from_secs(timeout_s))
+        .send()
+        .await
+    {
+        if let Ok(data) = resp.json::<Value>().await {
+            if let Some(row) = data.get("items").and_then(|v| v.as_array()).and_then(|a| a.first()) {
+                if let (Some(s), Some(e)) = (row["intro_start_ms"].as_f64(), row["intro_end_ms"].as_f64()) {
+                    if e > s {
+                        out.push(("Intro".to_string(), s, e));
+                    }
+                }
+                if let (Some(s), Some(e)) = (row["credits_start_ms"].as_f64(), row["credits_end_ms"].as_f64()) {
+                    if e > s {
+                        out.push(("Outro".to_string(), s, e));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn media_segments(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3129,47 +3576,102 @@ async fn media_segments(
     {
         return Json(empty).into_response();
     }
-    let Some(desc) = resolve_descriptor_for_id(&ctx, &item_id).await else {
-        return Json(empty).into_response();
-    };
-    // Query IntroDB when an IMDb id is present
-    let imdb = desc.stremio_id.split(':').next().unwrap_or("");
-    if !imdb.starts_with("tt") {
-        return Json(empty).into_response();
-    }
-    let url = if let (Some(s), Some(e)) = (desc.season_number, desc.episode_number) {
-        format!("https://api.introdb.app/segments?imdb_id={imdb}&season={s}&episode={e}")
-    } else {
-        format!("https://api.introdb.app/segments?imdb_id={imdb}")
-    };
-    let mut items = Vec::new();
-    if let Ok(resp) = state
-        .http
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(4))
-        .send()
-        .await
-    {
-        if let Ok(data) = resp.json::<Value>().await {
-            for (kind_key, jf_type) in [("intro", "Intro"), ("recap", "Recap"), ("outro", "Outro")] {
-                if let Some(seg) = data.get(kind_key).and_then(|v| v.as_object()) {
-                    let start_ms = seg.get("start_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let end_ms = seg.get("end_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    if end_ms > start_ms {
-                        items.push(json!({
-                            "Id": encode_item_id("seg", &format!("{item_id}|{jf_type}")),
-                            "ItemId": item_id,
-                            "Type": jf_type,
-                            "StartTicks": (start_ms as i64) * TICKS_PER_MS,
-                            "EndTicks": (end_ms as i64) * TICKS_PER_MS,
-                        }));
-                    }
-                }
+    let now = Utc::now().timestamp();
+    if let Ok(cache) = store().segments_cache.lock() {
+        if let Some((exp, cached_items)) = cache.get(&item_id) {
+            if *exp > now {
+                return Json(json!({ "Items": cached_items, "TotalRecordCount": cached_items.len(), "StartIndex": 0 })).into_response();
             }
         }
     }
-    let total = items.len();
-    Json(json!({ "Items": items, "TotalRecordCount": total, "StartIndex": 0 })).into_response()
+
+    let Some(desc) = resolve_descriptor_for_id(&ctx, &item_id).await else {
+        return Json(empty).into_response();
+    };
+    let parsed_id = IdParser::parse(&desc.stremio_id, &desc.media_type);
+    let meta_svc = MetadataService::new(
+        state.http.clone(),
+        None,
+        ctx.user_data.tmdb_api_key.clone(),
+        ctx.user_data.tmdb_access_token.clone(),
+    );
+    let anime_entry = if let Some(ref pid) = parsed_id {
+        meta_svc.lookup_anime_entry(pid.id_type, &pid.value).await
+    } else {
+        None
+    };
+
+    let base_imdb = parsed_id
+        .as_ref()
+        .filter(|p| p.id_type == IdType::ImdbId)
+        .map(|p| p.value.as_str())
+        .or_else(|| {
+            anime_entry.as_ref().and_then(|a| a.imdb_id.as_deref())
+        })
+        .unwrap_or("");
+    let tmdb_id = parsed_id
+        .as_ref()
+        .filter(|p| p.id_type == IdType::ThemoviedbId)
+        .and_then(|p| p.value.parse::<u64>().ok())
+        .or_else(|| anime_entry.as_ref().and_then(|a| a.themoviedb_id));
+    let mal_id = parsed_id
+        .as_ref()
+        .filter(|p| p.id_type == IdType::MalId)
+        .and_then(|p| p.value.parse::<u64>().ok())
+        .or_else(|| anime_entry.as_ref().and_then(|a| a.mal_id));
+    let anilist_id = parsed_id
+        .as_ref()
+        .filter(|p| p.id_type == IdType::AnilistId)
+        .and_then(|p| p.value.parse::<u64>().ok())
+        .or_else(|| anime_entry.as_ref().and_then(|a| a.anilist_id));
+
+    let pmdb_key = ctx
+        .user_data
+        .extra
+        .get("pmdbApiKey")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| env_str("JELLYFIN_SEGMENTS_PMDB_API_KEY", ""));
+    let timeout_s = segs_timeout_secs();
+
+    let (r_intro, r_aniskip, r_animeskip, r_pmdb) = tokio::join!(
+        query_introdb(&state.http, base_imdb, desc.season_number, desc.episode_number, timeout_s),
+        query_aniskip(&state.http, mal_id, desc.episode_number, desc.runtime_ms, timeout_s),
+        query_animeskip(&state.http, anilist_id, desc.episode_number, timeout_s),
+        query_pmdb(&state.http, &pmdb_key, tmdb_id, &desc, timeout_s)
+    );
+
+    let mut merged_types: HashMap<String, (f64, f64)> = HashMap::new();
+    for src in [r_intro, r_aniskip, r_animeskip, r_pmdb] {
+        for (jf_type, s, e) in src {
+            merged_types.entry(jf_type).or_insert((s, e));
+        }
+    }
+    let items: Vec<Value> = merged_types
+        .into_iter()
+        .map(|(jf_type, (start_ms, end_ms))| {
+            json!({
+                "Id": encode_item_id("seg", &format!("{item_id}|{jf_type}")),
+                "ItemId": item_id,
+                "Type": jf_type,
+                "StartTicks": (start_ms as i64) * TICKS_PER_MS,
+                "EndTicks": (end_ms as i64) * TICKS_PER_MS,
+            })
+        })
+        .collect();
+
+    let ttl = if items.is_empty() {
+        segs_negative_ttl_secs()
+    } else {
+        segs_ttl_secs()
+    };
+    if let Ok(mut cache) = store().segments_cache.lock() {
+        if cache.len() > 10_000 {
+            cache.clear();
+        }
+        cache.insert(item_id, (now + ttl, items.clone()));
+    }
+    Json(json!({ "Items": items, "TotalRecordCount": items.len(), "StartIndex": 0 })).into_response()
 }
 
 async fn item_images_list(Path(item_id): Path<String>) -> Response {
@@ -3246,6 +3748,63 @@ struct PlaystateBody {
     is_paused: Option<bool>,
 }
 
+fn scrobble_media_from_desc(desc: &CachedDescriptor, pos_ticks: i64) -> ScrobbleMedia {
+    let parsed = IdParser::parse(&desc.stremio_id, &desc.media_type);
+    let imdb_id = parsed
+        .as_ref()
+        .filter(|p| p.id_type == IdType::ImdbId)
+        .map(|p| p.value.clone());
+    let tmdb_id = parsed
+        .as_ref()
+        .filter(|p| p.id_type == IdType::ThemoviedbId)
+        .and_then(|p| p.value.parse::<u64>().ok());
+    let anilist_id = parsed
+        .as_ref()
+        .filter(|p| p.id_type == IdType::AnilistId)
+        .and_then(|p| p.value.parse::<u64>().ok());
+    let mal_id = parsed
+        .as_ref()
+        .filter(|p| p.id_type == IdType::MalId)
+        .and_then(|p| p.value.parse::<u64>().ok());
+    let progress_pct = desc
+        .runtime_ms
+        .filter(|&ms| ms > 0.0)
+        .map(|ms| ((pos_ticks as f64 / (ms * TICKS_PER_MS as f64)) * 100.0).clamp(0.0, 100.0))
+        .unwrap_or(0.0);
+    ScrobbleMedia {
+        imdb_id,
+        tmdb_id,
+        anilist_id,
+        mal_id,
+        is_episode: desc.episode_number.is_some() || desc.media_type == "series",
+        season: desc.season_number,
+        episode: desc.episode_number,
+        title: desc.name.clone(),
+        progress_pct,
+    }
+}
+
+fn spawn_tracker_scrobble(
+    state: &AppState,
+    ctx: &JfContext,
+    item_id: &str,
+    pos_ticks: i64,
+    action: ScrobbleAction,
+) {
+    let sinks = tracker_sinks_for_user(&ctx.user_data);
+    if sinks.is_empty() {
+        return;
+    }
+    let Some(desc) = lookup_cached_item(item_id) else {
+        return;
+    };
+    let media = scrobble_media_from_desc(&desc, pos_ticks);
+    let http = state.http.clone();
+    tokio::spawn(async move {
+        dispatch_scrobble(&http, &sinks, action, &media).await;
+    });
+}
+
 async fn playing_start(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3259,13 +3818,17 @@ async fn playing_start(
     };
     let body = body.map(|b| b.0).unwrap_or_default();
     let item_id = body.item_id.or_else(|| query.get("ItemId").cloned());
+    let pos = body.position_ticks.unwrap_or(0);
     if let Ok(mut map) = store().sessions.lock() {
         let sid = get_simple_text_hash(&format!("{}:{}", ctx.user_id, ctx.client.device_id))[..24].to_string();
         if let Some(s) = map.get_mut(&sid) {
-            s.now_playing_id = item_id;
-            s.position_ticks = body.position_ticks.unwrap_or(0);
+            s.now_playing_id = item_id.clone();
+            s.position_ticks = pos;
             s.is_paused = body.is_paused.unwrap_or(false);
         }
+    }
+    if let Some(ref iid) = item_id {
+        spawn_tracker_scrobble(&state, &ctx, iid, pos, ScrobbleAction::Start);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -3295,6 +3858,9 @@ async fn playing_progress(
             "UserDataChanged",
             json!({ "UserId": ctx.user_id, "UserDataList": [dto] }),
         );
+        if body.is_paused == Some(true) {
+            spawn_tracker_scrobble(&state, &ctx, &item_id, pos, ScrobbleAction::Pause);
+        }
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -3332,6 +3898,13 @@ async fn playing_stopped(
             "UserDataChanged",
             json!({ "UserId": ctx.user_id, "UserDataList": [dto] }),
         );
+        spawn_tracker_scrobble(
+            &state,
+            &ctx,
+            &item_id,
+            body.position_ticks.unwrap_or(0),
+            ScrobbleAction::Stop,
+        );
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -3357,6 +3930,16 @@ async fn toggle_played(
         "UserDataChanged",
         json!({ "UserId": ctx.user_id, "UserDataList": [dto.clone()] }),
     );
+    let sinks = tracker_sinks_for_user(&ctx.user_data);
+    if !sinks.is_empty() {
+        if let Some(desc) = lookup_cached_item(item_id) {
+            let media = scrobble_media_from_desc(&desc, 0);
+            let http = state.http.clone();
+            tokio::spawn(async move {
+                dispatch_watched(&http, &sinks, &media, mark_played).await;
+            });
+        }
+    }
     Json(dto).into_response()
 }
 
@@ -3532,6 +4115,17 @@ async fn set_rating_user(
     let entry = watch.entry(item_id.clone()).or_default();
     if let Some(r) = rating {
         entry.rating = Some(r);
+        let sinks = tracker_sinks_for_user(&ctx.user_data);
+        if !sinks.is_empty() {
+            if let Some(desc) = lookup_cached_item(&item_id) {
+                let media = scrobble_media_from_desc(&desc, 0);
+                let http = state.http.clone();
+                let r_u8 = r.round().clamp(1.0, 10.0) as u8;
+                tokio::spawn(async move {
+                    dispatch_rating(&http, &sinks, &media, r_u8).await;
+                });
+            }
+        }
     }
     let dto = user_data_dto(Some(entry), None, &item_id);
     save_watch_map(&state, &ctx.scope_key, &watch).await;
@@ -4629,8 +5223,8 @@ pub fn router() -> Router<AppState> {
         .route("/Users/{userId}/Items/Latest", get(items_latest))
         .route("/UserItems/Resume", get(items_resume))
         .route("/Users/{userId}/Items/Resume", get(items_resume))
-        .route("/Shows/NextUp", get(empty_list_handler))
-        .route("/Shows/Upcoming", get(empty_list_handler))
+        .route("/Shows/NextUp", get(shows_next_up))
+        .route("/Shows/Upcoming", get(shows_upcoming))
         .route("/Shows/{itemId}/Seasons", get(shows_seasons))
         .route("/Shows/{itemId}/Episodes", get(shows_episodes))
         .route("/Items/Filters", get(items_filters))
@@ -4642,10 +5236,10 @@ pub fn router() -> Router<AppState> {
         .route("/Items/{itemId}/Similar", get(item_similar))
         .route("/Movies/{itemId}/Similar", get(item_similar))
         .route("/Shows/{itemId}/Similar", get(item_similar))
-        .route("/Movies/Recommendations", get(empty_array_handler))
+        .route("/Movies/Recommendations", get(movies_recommendations))
         .route("/Search/Hints", get(search_hints))
         .route("/Genres", get(genres_list))
-        .route("/Genres/{name}", get(empty_list_handler))
+        .route("/Genres/{name}", get(genre_items))
         .route("/Persons", get(empty_list_handler))
         .route("/Persons/{name}", get(|| async { StatusCode::NOT_FOUND }))
         .route("/LiveTv/Info", get(livetv_info))
@@ -4653,7 +5247,7 @@ pub fn router() -> Router<AppState> {
         .route("/LiveTv/Channels", get(livetv_channels))
         .route("/LiveTv/Channels/{itemId}", get(item_detail))
         .route("/LiveTv/Programs", get(livetv_programs).post(livetv_programs))
-        .route("/LiveTv/Programs/Recommended", get(empty_list_handler))
+        .route("/LiveTv/Programs/Recommended", get(livetv_programs_recommended))
         .route("/LiveTv/Programs/{itemId}", get(item_detail))
         // Playback / Streams / Subtitles / MediaSegments / Images
         .route("/Items/{itemId}/PlaybackInfo", get(playback_info).post(playback_info))

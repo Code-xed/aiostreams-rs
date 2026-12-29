@@ -207,6 +207,11 @@ async fn main() -> anyhow::Result<()> {
             );
     }
 
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        background_scheduler(bg_state).await;
+    });
+
     let app = app
         .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
@@ -234,6 +239,28 @@ async fn legacy_reconfigure_stream(
         "stream",
         "Legacy configuration URL detected. Please open AIOStreams Configure and reinstall your addon.",
     ))
+}
+
+async fn background_scheduler(state: AppState) {
+    let mut tick: u64 = 0;
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        tick = tick.saturating_add(1);
+        if tick == 1 {
+            continue;
+        }
+        // Clean unkept un-protected library items older than 48 hours every 30 min
+        if tick.is_multiple_of(30) {
+            let _ = state.db.engine_library_prune_unkept(48 * 3600).await;
+        }
+        // Periodic *arr queue repair sweep & blocklist sync when configured
+        if tick.is_multiple_of(15) {
+            let _ = routes::dashboard::run_arr_repairs_once(&state).await;
+            let _ = routes::dashboard::refresh_all_blocklist_sources(&state).await;
+        }
+    }
 }
 
 async fn shutdown_signal() {

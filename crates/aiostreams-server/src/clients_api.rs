@@ -10,7 +10,10 @@ use serde_json::{json, Value};
 
 use aiostreams_core::auth::{check_auth_token, AuthTokenCheck, Permission};
 use aiostreams_core::crypto::generate_uuid;
-use aiostreams_core::nntp::{parse_magnet_uri, parse_nzb_xml, parse_torrent_bytes, USENET_METRICS};
+use aiostreams_core::nntp::{
+    fetch_nzb_range, fetch_torrent_range, parse_magnet_trackers, parse_magnet_uri, parse_nzb_xml,
+    parse_torrent_bytes, NzbSegment, TorrentStreamMeta, USENET_METRICS,
+};
 
 use crate::state::{ApiResponse, AppState};
 
@@ -524,6 +527,23 @@ async fn qbt_torrents_add(
         if let Some((hash, dn)) = parse_magnet_uri(line) {
             let name = dn.unwrap_or_else(|| hash.clone());
             let rk = format!("btih:{hash}");
+            let trackers = parse_magnet_trackers(line);
+            let meta_json = (!trackers.is_empty())
+                .then(|| {
+                    serde_json::to_string(&TorrentStreamMeta {
+                        info_hash: hash.clone(),
+                        piece_length: 0,
+                        file_offset: 0,
+                        file_size: 0,
+                        trackers,
+                        pieces_hex: String::new(),
+                    })
+                    .ok()
+                })
+                .flatten();
+            let files = meta_json
+                .map(|mj| vec![(name.clone(), name.clone(), 0, None, Some(mj))])
+                .unwrap_or_default();
             let _ = state
                 .db
                 .engine_library_upsert(
@@ -541,7 +561,7 @@ async fn qbt_torrents_add(
                     false,
                     true,
                     0,
-                    Vec::new(),
+                    files,
                 )
                 .await;
             added += 1;
@@ -552,10 +572,25 @@ async fn qbt_torrents_add(
         if let Ok(parsed) = parse_torrent_bytes(&body) {
             let rk = format!("btih:{}", parsed.info_hash);
             let mag = format!("magnet:?xt=urn:btih:{}", parsed.info_hash);
+            let info_hash = parsed.info_hash.clone();
+            let piece_length = parsed.piece_length;
+            let pieces_hex = parsed.pieces_hex.clone();
+            let trackers = parsed.trackers.clone();
             let files: Vec<_> = parsed
                 .files
                 .into_iter()
-                .map(|f| (f.path, f.name, f.size, None, None))
+                .map(|f| {
+                    let meta_json = serde_json::to_string(&TorrentStreamMeta {
+                        info_hash: info_hash.clone(),
+                        piece_length,
+                        file_offset: f.offset,
+                        file_size: f.size,
+                        trackers: trackers.clone(),
+                        pieces_hex: pieces_hex.clone(),
+                    })
+                    .ok();
+                    (f.path, f.name, f.size, None, meta_json)
+                })
                 .collect();
             let _ = state
                 .db
@@ -660,58 +695,179 @@ async fn serve_engine_stream_bare(
     serve_engine_stream(state, Path((token, "stream.mkv".to_string())), headers).await
 }
 
+fn parse_byte_range(headers: &HeaderMap, total_size: u64, default_chunk: u64) -> Option<(u64, u64, bool)> {
+    if total_size == 0 {
+        return None;
+    }
+    if let Some(raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let spec = raw.trim().strip_prefix("bytes=")?;
+        let (s_str, e_str) = spec.split_once('-')?;
+        let start = s_str.trim().parse::<u64>().ok()?;
+        if start >= total_size {
+            return None;
+        }
+        let requested_end = e_str
+            .trim()
+            .parse::<u64>()
+            .unwrap_or_else(|_| start.saturating_add(default_chunk.saturating_sub(1)));
+        let clamped_end = requested_end
+            .min(total_size - 1)
+            .min(start.saturating_add(8 * 1024 * 1024 - 1));
+        return Some((start, clamped_end.max(start), true));
+    }
+    let end = total_size.min(default_chunk) - 1;
+    Some((0, end, end + 1 < total_size))
+}
+
+pub(crate) async fn stream_library_file(
+    state: &AppState,
+    token: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let parts: Vec<&str> = token.splitn(3, ':').collect();
+    if parts.len() < 2 {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Stream token not found" })),
+        )
+            .into_response();
+    }
+    let kind = parts[0];
+    let id = parts[1];
+    let idx: i64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let Ok(files) = state.db.engine_library_get_files(kind, id).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some((_, _, fname, fsz, murl, segs_json)) = files
+        .into_iter()
+        .find(|(fidx, _, _, _, _, _)| *fidx == idx)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Stream file not found" })),
+        )
+            .into_response();
+    };
+
+    if let Some(url) = murl {
+        let mut req = state.http.get(&url);
+        if let Some(r) = headers.get(header::RANGE) {
+            req = req.header(header::RANGE, r);
+        }
+        if let Ok(up) = req.send().await {
+            let st = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::OK);
+            let mut builder = Response::builder().status(st);
+            for h in [
+                header::CONTENT_TYPE,
+                header::CONTENT_LENGTH,
+                header::CONTENT_RANGE,
+                header::ACCEPT_RANGES,
+            ] {
+                if let Some(v) = up.headers().get(&h) {
+                    builder = builder.header(&h, v);
+                }
+            }
+            return builder
+                .body(Body::from_stream(up.bytes_stream()))
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+        }
+    }
+
+    if let Some(ref sjson) = segs_json {
+        if kind == "usenet" {
+            if let Ok(segments) = serde_json::from_str::<Vec<NzbSegment>>(sjson) {
+                let total_bytes: u64 = if fsz > 0 {
+                    fsz
+                } else {
+                    segments.iter().map(|s| s.bytes).sum()
+                };
+                let providers = state
+                    .db
+                    .get_kv_json("usenet", "providers")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let Some((start, end, partial)) =
+                    parse_byte_range(headers, total_bytes, 4 * 1024 * 1024)
+                else {
+                    return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                };
+                match fetch_nzb_range(&segments, &providers, start, end).await {
+                    Ok(chunk) => {
+                        let actual_end = start + chunk.len().saturating_sub(1) as u64;
+                        let st = if partial {
+                            StatusCode::PARTIAL_CONTENT
+                        } else {
+                            StatusCode::OK
+                        };
+                        return Response::builder()
+                            .status(st)
+                            .header(header::CONTENT_TYPE, "application/octet-stream")
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, chunk.len().to_string())
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{actual_end}/{total_bytes}"),
+                            )
+                            .body(Body::from(chunk))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    }
+                    Err(e) => {
+                        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response();
+                    }
+                }
+            }
+        } else if kind == "torrent" {
+            if let Ok(meta) = serde_json::from_str::<TorrentStreamMeta>(sjson) {
+                let total_bytes = if fsz > 0 { fsz } else { meta.file_size };
+                let Some((start, end, partial)) =
+                    parse_byte_range(headers, total_bytes, meta.piece_length.max(2 * 1024 * 1024))
+                else {
+                    return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                };
+                match fetch_torrent_range(&state.http, &meta, start, end).await {
+                    Ok(chunk) => {
+                        let actual_end = start + chunk.len().saturating_sub(1) as u64;
+                        let st = if partial {
+                            StatusCode::PARTIAL_CONTENT
+                        } else {
+                            StatusCode::OK
+                        };
+                        return Response::builder()
+                            .status(st)
+                            .header(header::CONTENT_TYPE, "application/octet-stream")
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, chunk.len().to_string())
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{actual_end}/{total_bytes}"),
+                            )
+                            .body(Body::from(chunk))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    }
+                    Err(e) => {
+                        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response();
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": format!("No stream source available for {fname} ({fsz} bytes)") })),
+    )
+        .into_response()
+}
+
 async fn serve_engine_stream(
     State(state): State<AppState>,
     Path((token, _filename)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let parts: Vec<&str> = token.splitn(3, ':').collect();
-    if parts.len() >= 2 {
-        let kind = parts[0];
-        let id = parts[1];
-        let idx: i64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-        if let Ok(files) = state.db.engine_library_get_files(kind, id).await {
-            if let Some((_, _, fname, fsz, murl, _)) = files
-                .into_iter()
-                .find(|(fidx, _, _, _, _, _)| *fidx == idx)
-            {
-                if let Some(url) = murl {
-                    let mut req = state.http.get(&url);
-                    if let Some(r) = headers.get(header::RANGE) {
-                        req = req.header(header::RANGE, r);
-                    }
-                    if let Ok(up) = req.send().await {
-                        let st = StatusCode::from_u16(up.status().as_u16())
-                            .unwrap_or(StatusCode::OK);
-                        let mut builder = Response::builder().status(st);
-                        for h in [
-                            header::CONTENT_TYPE,
-                            header::CONTENT_LENGTH,
-                            header::CONTENT_RANGE,
-                            header::ACCEPT_RANGES,
-                        ] {
-                            if let Some(v) = up.headers().get(&h) {
-                                builder = builder.header(&h, v);
-                            }
-                        }
-                        return builder
-                            .body(Body::from_stream(up.bytes_stream()))
-                            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
-                    }
-                }
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "error": format!("No direct stream URL cached for {fname} ({fsz} bytes)") })),
-                )
-                    .into_response();
-            }
-        }
-    }
-    (
-        StatusCode::NOT_FOUND,
-        Json(json!({ "error": "Stream token not found" })),
-    )
-        .into_response()
+    stream_library_file(&state, &token, &headers).await
 }
 
 pub fn build_ustar_header(name: &str, size: u64, mtime_secs: u64) -> [u8; 512] {

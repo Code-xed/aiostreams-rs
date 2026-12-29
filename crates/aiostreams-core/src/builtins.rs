@@ -16,7 +16,7 @@ use crate::debrid::{
 use crate::error::{ApiError, ErrorCode};
 use crate::metadata::{build_search_queries, MetadataService};
 use crate::models::{
-    Manifest, ManifestBehaviorHints, ManifestResource, Stream, StreamBehaviorHints,
+    Manifest, ManifestBehaviorHints, ManifestResource, ProxyHeaders, Stream, StreamBehaviorHints,
     StrictManifestResource, UserData,
 };
 use crate::seadex::SeaDexDataset;
@@ -46,6 +46,12 @@ pub struct BuiltinAddonConfig {
     pub show_uncached: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_types: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_audio_files: Option<bool>,
 }
 
 impl BuiltinAddonConfig {
@@ -92,6 +98,9 @@ impl BuiltinAddonConfig {
             paginate: options.get("paginate").and_then(|v| v.as_bool()),
             show_uncached: options.get("showUncached").and_then(|v| v.as_bool()),
             media_types,
+            refresh_token: str_opt("refreshToken"),
+            access_token: str_opt("accessToken"),
+            include_audio_files: options.get("includeAudioFiles").and_then(|v| v.as_bool()),
         }
     }
 }
@@ -136,6 +145,7 @@ pub struct ScrapedItem {
     pub file_idx: Option<u32>,
     pub seadex_best: Option<bool>,
     pub sources: Vec<String>,
+    pub proxy_headers: Option<ProxyHeaders>,
 }
 
 pub fn normalize_builtin_slug(slug: &str) -> &str {
@@ -232,6 +242,7 @@ pub async fn fetch_builtin_streams(
         "seadex" => search_seadex(http, &meta_svc, parsed_id.as_ref()).await,
         "easynews" => search_easynews(http, cfg, &queries).await,
         "library" => search_library(http, cfg, metadata.title.as_deref().unwrap_or("")).await,
+        "gdrive" => search_gdrive(http, cfg, &queries).await,
         _ => Vec::new(),
     };
 
@@ -289,6 +300,8 @@ async fn build_streams_from_items(
                 behavior_hints: Some(StreamBehaviorHints {
                     filename: Some(item.title.clone()),
                     video_size: item.size,
+                    proxy_headers: item.proxy_headers.clone(),
+                    not_web_ready: item.proxy_headers.as_ref().map(|_| true),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1439,4 +1452,94 @@ pub async fn gdrive_list_files(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default()
+}
+
+pub async fn search_gdrive(
+    http: &reqwest::Client,
+    cfg: &BuiltinAddonConfig,
+    queries: &[String],
+) -> Vec<ScrapedItem> {
+    let mut cfg_val = serde_json::json!({});
+    if let Some(ref rt) = cfg.refresh_token {
+        cfg_val["refreshToken"] = serde_json::json!(rt);
+    }
+    if let Some(ref at) = cfg.access_token {
+        cfg_val["accessToken"] = serde_json::json!(at);
+    }
+    let Some(token) = gdrive_access_token(http, &cfg_val).await else {
+        return Vec::new();
+    };
+    let mut headers_map = HashMap::new();
+    headers_map.insert("Authorization".to_string(), format!("Bearer {token}"));
+    let proxy_headers = ProxyHeaders {
+        request: Some(headers_map),
+        ..Default::default()
+    };
+
+    let mut seen_ids = HashSet::new();
+    let mut out = Vec::new();
+    let query_terms: Vec<Option<&str>> = if queries.is_empty() {
+        vec![None]
+    } else {
+        queries.iter().take(2).map(|q| Some(q.as_str())).collect()
+    };
+    for term in query_terms {
+        let mut q = if cfg.include_audio_files == Some(true) {
+            "trashed = false and (mimeType contains 'video/' or mimeType contains 'audio/')".to_string()
+        } else {
+            "trashed = false and mimeType contains 'video/'".to_string()
+        };
+        if let Some(s) = term.filter(|x| !x.is_empty()) {
+            let escaped = s.replace('\'', "\\'");
+            q.push_str(&format!(" and name contains '{escaped}'"));
+        }
+        let url = format!(
+            "https://www.googleapis.com/drive/v3/files?q={}&corpora=allDrives&includeItemsFromAllDrives=true&supportsAllDrives=true&fields=files(id,name,size,mimeType)&pageSize=50",
+            encode(&q)
+        );
+        let Ok(resp) = http
+            .get(&url)
+            .bearer_auth(&token)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(val) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        for f in val
+            .get("files")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let Some(fid) = f.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !seen_ids.insert(fid.to_string()) {
+                continue;
+            }
+            let title = f
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(fid)
+                .to_string();
+            let size = f
+                .get("size")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
+            out.push(ScrapedItem {
+                title,
+                direct_url: Some(format!(
+                    "https://www.googleapis.com/drive/v3/files/{fid}?alt=media&acknowledgeAbuse=true"
+                )),
+                size,
+                indexer: "GDrive".to_string(),
+                proxy_headers: Some(proxy_headers.clone()),
+                ..Default::default()
+            });
+        }
+    }
+    out
 }

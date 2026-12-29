@@ -1,4 +1,3 @@
-use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -60,14 +59,14 @@ fn check_basic_webdav(headers: &HeaderMap) -> bool {
     )
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct DavNode {
     href: String,
     is_dir: bool,
     size: u64,
     content_type: String,
     modified_ms: i64,
-    media_url: Option<String>,
+    stream_token: Option<String>,
 }
 
 fn xml_escape(s: &str) -> String {
@@ -156,7 +155,7 @@ async fn list_children(
             size: 0,
             content_type: "httpd/unix-directory".to_string(),
             modified_ms: epoch,
-            media_url: None,
+            stream_token: None,
         };
         let children = vec![
             DavNode {
@@ -165,7 +164,7 @@ async fn list_children(
                 size: 0,
                 content_type: "httpd/unix-directory".to_string(),
                 modified_ms: epoch,
-                media_url: None,
+                stream_token: None,
             },
             DavNode {
                 href: encode_href(&["torrents".to_string()], true),
@@ -173,7 +172,7 @@ async fn list_children(
                 size: 0,
                 content_type: "httpd/unix-directory".to_string(),
                 modified_ms: epoch,
-                media_url: None,
+                stream_token: None,
             },
         ];
         return Ok(Some((root, children)));
@@ -193,7 +192,7 @@ async fn list_children(
             size: 0,
             content_type: "httpd/unix-directory".to_string(),
             modified_ms: epoch,
-            media_url: None,
+            stream_token: None,
         };
         let children = ["by-id", "content", "completed"]
             .into_iter()
@@ -203,7 +202,7 @@ async fn list_children(
                 size: 0,
                 content_type: "httpd/unix-directory".to_string(),
                 modified_ms: epoch,
-                media_url: None,
+                stream_token: None,
             })
             .collect();
         return Ok(Some((me, children)));
@@ -221,7 +220,7 @@ async fn list_children(
             size: 0,
             content_type: "httpd/unix-directory".to_string(),
             modified_ms: epoch,
-            media_url: None,
+            stream_token: None,
         };
         let mut children = Vec::new();
         let mut seen_cats = std::collections::HashSet::new();
@@ -233,7 +232,7 @@ async fn list_children(
                     size: 0,
                     content_type: "httpd/unix-directory".to_string(),
                     modified_ms: *added_at,
-                    media_url: None,
+                    stream_token: None,
                 });
                 continue;
             }
@@ -251,7 +250,7 @@ async fn list_children(
                         size: 0,
                         content_type: "httpd/unix-directory".to_string(),
                         modified_ms: epoch,
-                        media_url: None,
+                        stream_token: None,
                     });
                 }
             } else {
@@ -264,7 +263,7 @@ async fn list_children(
                     size: 0,
                     content_type: "httpd/unix-directory".to_string(),
                     modified_ms: *added_at,
-                    media_url: None,
+                    stream_token: None,
                 });
             }
         }
@@ -287,7 +286,7 @@ async fn list_children(
                 size: 0,
                 content_type: "httpd/unix-directory".to_string(),
                 modified_ms: added_at,
-                media_url: None,
+                stream_token: None,
             };
             let children = files
                 .iter()
@@ -305,7 +304,7 @@ async fn list_children(
                     size: 0,
                     content_type: "httpd/unix-directory".to_string(),
                     modified_ms: added_at,
-                    media_url: None,
+                    stream_token: None,
                 })
                 .collect();
             return Ok(Some((me, children)));
@@ -314,7 +313,7 @@ async fn list_children(
             let Ok(target_idx) = segments[3].parse::<i64>() else {
                 return Ok(None);
             };
-            let Some((_, _, fname, fsz, murl, _)) =
+            let Some((_, _, fname, fsz, _, _)) =
                 files.into_iter().find(|(idx, _, _, _, _, _)| *idx == target_idx)
             else {
                 return Ok(None);
@@ -325,7 +324,7 @@ async fn list_children(
                 size: 0,
                 content_type: "httpd/unix-directory".to_string(),
                 modified_ms: added_at,
-                media_url: None,
+                stream_token: None,
             };
             let child = DavNode {
                 href: encode_href(
@@ -342,7 +341,7 @@ async fn list_children(
                 size: fsz,
                 content_type: mime_for_name(&fname).to_string(),
                 modified_ms: added_at,
-                media_url: murl,
+                stream_token: Some(format!("{kind}:{id}:{target_idx}")),
             };
             return Ok(Some((me, vec![child])));
         }
@@ -350,7 +349,7 @@ async fn list_children(
             let Ok(target_idx) = segments[3].parse::<i64>() else {
                 return Ok(None);
             };
-            let Some((_, _, fname, fsz, murl, _)) = files
+            let Some((_, _, fname, fsz, _, _)) = files
                 .into_iter()
                 .find(|(idx, _, nm, _, _, _)| *idx == target_idx && nm == &segments[4])
             else {
@@ -362,7 +361,7 @@ async fn list_children(
                 size: fsz,
                 content_type: mime_for_name(&fname).to_string(),
                 modified_ms: added_at,
-                media_url: murl,
+                stream_token: Some(format!("{kind}:{id}:{target_idx}")),
             };
             return Ok(Some((me, Vec::new())));
         }
@@ -387,7 +386,7 @@ async fn list_children(
             size: 0,
             content_type: "httpd/unix-directory".to_string(),
             modified_ms: epoch,
-            media_url: None,
+            stream_token: None,
         };
         let children = cat_jobs
             .into_iter()
@@ -405,7 +404,7 @@ async fn list_children(
                 size: 0,
                 content_type: "httpd/unix-directory".to_string(),
                 modified_ms: *added_at,
-                media_url: None,
+                stream_token: None,
             })
             .collect();
         return Ok(Some((me, children)));
@@ -430,7 +429,7 @@ async fn list_children(
     };
     let files = state.db.engine_library_get_files(kind, jid).await?;
     if let Some(fname_target) = file_seg {
-        let Some((_, _, fname, fsz, murl, _)) = files
+        let Some((fidx, _, fname, fsz, _, _)) = files
             .into_iter()
             .find(|(_, _, nm, _, _, _)| nm == &fname_target)
         else {
@@ -442,7 +441,7 @@ async fn list_children(
             size: fsz,
             content_type: mime_for_name(&fname).to_string(),
             modified_ms: *added_at,
-            media_url: murl,
+            stream_token: Some(format!("{kind}:{jid}:{fidx}")),
         };
         return Ok(Some((me, Vec::new())));
     }
@@ -453,11 +452,11 @@ async fn list_children(
         size: 0,
         content_type: "httpd/unix-directory".to_string(),
         modified_ms: *added_at,
-        media_url: None,
+        stream_token: None,
     };
     let children = files
         .into_iter()
-        .map(|(_, _, fname, fsz, murl, _)| {
+        .map(|(fidx, _, fname, fsz, _, _)| {
             let mut next_segs = segments.to_vec();
             next_segs.push(fname.clone());
             DavNode {
@@ -466,7 +465,7 @@ async fn list_children(
                 size: fsz,
                 content_type: mime_for_name(&fname).to_string(),
                 modified_ms: *added_at,
-                media_url: murl,
+                stream_token: Some(format!("{kind}:{jid}:{fidx}")),
             }
         })
         .collect();
@@ -584,29 +583,8 @@ async fn webdav_handler(
     }
 
     if method == Method::GET {
-        if let Some(ref url) = node.media_url {
-            let mut req = state.http.get(url);
-            if let Some(r) = headers.get(header::RANGE) {
-                req = req.header(header::RANGE, r);
-            }
-            if let Ok(up) = req.send().await {
-                let st = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::OK);
-                let mut builder = Response::builder().status(st);
-                for h in [
-                    header::CONTENT_TYPE,
-                    header::CONTENT_LENGTH,
-                    header::CONTENT_RANGE,
-                    header::ACCEPT_RANGES,
-                ] {
-                    if let Some(v) = up.headers().get(&h) {
-                        builder = builder.header(&h, v);
-                    }
-                }
-                let body = Body::from_stream(up.bytes_stream());
-                return builder
-                    .body(body)
-                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
-            }
+        if let Some(ref tok) = node.stream_token {
+            return crate::clients_api::stream_library_file(&state, tok, &headers).await;
         }
         return (StatusCode::NOT_FOUND, "No stream source for this virtual file").into_response();
     }

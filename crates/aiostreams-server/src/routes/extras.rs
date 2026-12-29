@@ -633,6 +633,18 @@ pub async fn user_watch_state(
 ) -> Result<impl IntoResponse, ServerError> {
     let (uuid, pw) = resolve_authed_uuid(&state, &headers).await?;
     let ud = state.db.get_user(&uuid, &pw).await?;
+    let sinks = aiostreams_core::watch_state::tracker_sinks_for_user(&ud);
+    let trackers: Vec<Value> = sinks
+        .iter()
+        .map(|s| {
+            json!({
+                "presetId": s.preset_id,
+                "addon": s.addon,
+                "label": s.label,
+                "hasToken": s.access_token.is_some(),
+            })
+        })
+        .collect();
     let available: Vec<Value> = ud
         .presets
         .unwrap_or_default()
@@ -643,14 +655,15 @@ pub async fn user_watch_state(
                 "user": "",
                 "presetId": p.instance_id,
                 "addon": p.preset_type,
-                "viewers": false,
+                "viewers": true,
             })
         })
         .collect();
+    let has_active = sinks.iter().any(|s| s.access_token.is_some());
     Ok(ApiResponse::ok(json!({
-        "push": false,
-        "pull": false,
-        "trackers": [],
+        "push": has_active,
+        "pull": has_active,
+        "trackers": trackers,
         "available": available,
     })))
 }
