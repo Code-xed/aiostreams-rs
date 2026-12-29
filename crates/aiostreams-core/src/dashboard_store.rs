@@ -230,6 +230,42 @@ pub fn ensure_tables(conn: &Connection) -> Result<(), ApiError> {
             tracks INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_media_info_probes_finished ON media_info_probes(finished_at DESC);
+
+        CREATE TABLE IF NOT EXISTS engine_library (
+            id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            category TEXT,
+            origin TEXT NOT NULL DEFAULT 'dashboard',
+            state TEXT NOT NULL DEFAULT 'ready',
+            fail_reason TEXT,
+            owner TEXT,
+            release_key TEXT,
+            source_url TEXT,
+            magnet TEXT,
+            is_private INTEGER NOT NULL DEFAULT 0,
+            kept INTEGER NOT NULL DEFAULT 0,
+            protected INTEGER NOT NULL DEFAULT 0,
+            hidden INTEGER NOT NULL DEFAULT 0,
+            client_added INTEGER NOT NULL DEFAULT 0,
+            total_size INTEGER NOT NULL DEFAULT 0,
+            added_at INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL,
+            PRIMARY KEY (kind, id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_engine_lib_kind_added ON engine_library(kind, added_at DESC);
+
+        CREATE TABLE IF NOT EXISTS engine_library_files (
+            kind TEXT NOT NULL,
+            job_id TEXT NOT NULL,
+            file_index INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            name TEXT NOT NULL,
+            size INTEGER NOT NULL DEFAULT 0,
+            media_url TEXT,
+            segments_json TEXT,
+            PRIMARY KEY (kind, job_id, file_index)
+        );
         ",
     )
     .map_err(|e| ApiError::with_message(ErrorCode::DatabaseError, e.to_string()))
@@ -2528,6 +2564,48 @@ impl Database {
         .await
     }
 
+    pub async fn media_info_share_batch(
+        &self,
+        after_key: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String, Option<i64>, Option<String>, i64, Value)>, ApiError>
+    {
+        let after = after_key.to_string();
+        let lim = limit.clamp(1, 1000) as i64;
+        self.run_db(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT release_key, file, origin, size, title, release_files, info_json
+                     FROM media_info
+                     WHERE origin IN ('local', 'stremthru') AND release_key > ?1
+                     ORDER BY release_key ASC LIMIT ?2",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![after, lim], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .flatten()
+                .filter_map(|(rk, file, orig, sz, title, rf, info_s)| {
+                    serde_json::from_str::<Value>(&info_s)
+                        .ok()
+                        .map(|info| (rk, file, orig, sz, title, rf, info))
+                })
+                .collect();
+            Ok(rows)
+        })
+        .await
+    }
+
     pub async fn media_info_upsert_backfill(
         &self,
         release_key: &str,
@@ -2747,10 +2825,10 @@ impl Database {
                 "probing": probing,
                 "probeOn": probe_on,
                 "storingProbes": storing_probes,
-                "lookupHost": Value::Null,
+                "lookupHost": crate::community::lookup_host(),
                 "sharing": {
-                    "enabled": false,
-                    "stored": { "running": false },
+                    "enabled": crate::community::sharing_enabled(),
+                    "stored": crate::community::stored_share_status(),
                 },
             }))
         })
@@ -2897,6 +2975,454 @@ impl Database {
             let total = filtered.len();
             let items: Vec<Value> = filtered.drain(..).skip(offset).take(lim).collect();
             Ok(json!({ "items": items, "total": total, "capped": total >= 1000 }))
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn engine_library_upsert(
+        &self,
+        kind: &str,
+        id: &str,
+        name: &str,
+        category: Option<&str>,
+        origin: &str,
+        state: &str,
+        owner: Option<&str>,
+        release_key: Option<&str>,
+        source_url: Option<&str>,
+        magnet: Option<&str>,
+        is_private: bool,
+        kept: bool,
+        client_added: bool,
+        total_size: u64,
+        files: Vec<(String, String, u64, Option<String>, Option<String>)>,
+    ) -> Result<(), ApiError> {
+        let now_ms = Utc::now().timestamp_millis();
+        let k_s = kind.to_string();
+        let id_s = id.to_string();
+        let nm_s = name.to_string();
+        let cat_s = category.map(str::to_string);
+        let org_s = origin.to_string();
+        let st_s = state.to_string();
+        let own_s = owner.map(str::to_string);
+        let rk_s = release_key.map(str::to_string);
+        let src_s = source_url.map(str::to_string);
+        let mag_s = magnet.map(str::to_string);
+        let sz_i = total_size as i64;
+        self.run_db(move |c| {
+            c.execute(
+                "INSERT INTO engine_library (
+                    id, kind, name, category, origin, state, owner, release_key, source_url, magnet,
+                    is_private, kept, protected, hidden, client_added, total_size, added_at, last_used_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,0,?13,?14,?15,?15)
+                 ON CONFLICT(kind, id) DO UPDATE SET
+                   name = excluded.name,
+                   category = COALESCE(excluded.category, engine_library.category),
+                   state = excluded.state,
+                   total_size = CASE WHEN excluded.total_size > 0 THEN excluded.total_size ELSE engine_library.total_size END,
+                   last_used_at = excluded.last_used_at",
+                params![
+                    id_s,
+                    k_s,
+                    nm_s,
+                    cat_s,
+                    org_s,
+                    st_s,
+                    own_s,
+                    rk_s,
+                    src_s,
+                    mag_s,
+                    if is_private { 1 } else { 0 },
+                    if kept { 1 } else { 0 },
+                    if client_added { 1 } else { 0 },
+                    sz_i,
+                    now_ms,
+                ],
+            )
+            .map_err(db_err)?;
+
+            if !files.is_empty() {
+                c.execute(
+                    "DELETE FROM engine_library_files WHERE kind = ?1 AND job_id = ?2",
+                    params![k_s, id_s],
+                )
+                .map_err(db_err)?;
+                for (idx, (fpath, fname, fsize, murl, segs)) in files.into_iter().enumerate() {
+                    c.execute(
+                        "INSERT INTO engine_library_files (kind, job_id, file_index, path, name, size, media_url, segments_json)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                        params![k_s, id_s, idx as i64, fpath, fname, fsize as i64, murl, segs],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn engine_library_list(
+        &self,
+        kind: Option<String>,
+        states: Vec<String>,
+        search: Option<String>,
+        sort: Option<String>,
+        dir: Option<String>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value, ApiError> {
+        let lim = limit.clamp(1, 200);
+        self.run_db(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, kind, name, category, origin, state, fail_reason, owner, release_key,
+                            source_url, magnet, is_private, kept, protected, hidden, client_added,
+                            total_size, added_at, last_used_at
+                     FROM engine_library",
+                )
+                .map_err(db_err)?;
+            let q_low = search
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, i64>(11)? != 0,
+                        r.get::<_, i64>(12)? != 0,
+                        r.get::<_, i64>(13)? != 0,
+                        r.get::<_, i64>(14)? != 0,
+                        r.get::<_, i64>(15)? != 0,
+                        r.get::<_, i64>(16)?,
+                        r.get::<_, i64>(17)?,
+                        r.get::<_, i64>(18)?,
+                    ))
+                })
+                .map_err(db_err)?;
+
+            let mut list = Vec::new();
+            for item in rows.flatten() {
+                if let Some(ref kf) = kind {
+                    if !kf.is_empty() && kf != &item.1 {
+                        continue;
+                    }
+                }
+                if !states.is_empty() && !states.contains(&item.5) {
+                    continue;
+                }
+                if let Some(ref q) = q_low {
+                    if !item.2.to_ascii_lowercase().contains(q)
+                        && !item.0.to_ascii_lowercase().contains(q)
+                    {
+                        continue;
+                    }
+                }
+                let fcount: i64 = c
+                    .query_row(
+                        "SELECT COUNT(*) FROM engine_library_files WHERE kind = ?1 AND job_id = ?2",
+                        params![item.1, item.0],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let rk = item
+                    .8
+                    .clone()
+                    .unwrap_or_else(|| format!("{}:{}", if item.1 == "torrent" { "btih" } else { "nh1" }, item.0));
+                let mut obj = json!({
+                    "id": item.0,
+                    "kind": item.1,
+                    "name": item.2,
+                    "size": item.16,
+                    "state": item.5,
+                    "origin": item.4,
+                    "failReason": item.6,
+                    "owner": item.7,
+                    "category": item.3,
+                    "addedAt": item.17,
+                    "lastUsedAt": item.18,
+                    "hidden": item.14,
+                    "protected": item.13,
+                    "files": fcount,
+                    "probeableFiles": fcount,
+                    "probedFiles": 0,
+                    "releaseKeys": [rk],
+                    "blocked": false,
+                });
+                if let Some(map) = obj.as_object_mut() {
+                    if item.1 == "torrent" {
+                        map.insert(
+                            "torrent".to_string(),
+                            json!({
+                                "private": item.11,
+                                "kept": item.12,
+                                "magnet": item.10.unwrap_or_else(|| format!("magnet:?xt=urn:btih:{}", item.0)),
+                            }),
+                        );
+                    } else {
+                        map.insert(
+                            "usenet".to_string(),
+                            json!({
+                                "nzbHash": item.0,
+                                "nzbName": item.2,
+                                "nzbUrl": item.9,
+                                "status": item.5,
+                                "size": item.16,
+                                "category": item.3,
+                                "addedAt": item.17,
+                                "lastUsedAt": item.18,
+                                "hidden": item.14,
+                                "protected": item.13,
+                                "client": item.15,
+                            }),
+                        );
+                    }
+                }
+                list.push((item.2, item.16, item.17, item.18, obj));
+            }
+
+            let asc = dir.as_deref() == Some("asc");
+            match sort.as_deref() {
+                Some("name") => {
+                    list.sort_unstable_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+                }
+                Some("size") => list.sort_unstable_by_key(|a| a.1),
+                Some("added") => list.sort_unstable_by_key(|a| a.2),
+                _ => list.sort_unstable_by_key(|a| a.3),
+            }
+            if !asc {
+                list.reverse();
+            }
+            let total = list.len();
+            let items: Vec<Value> = list
+                .into_iter()
+                .skip(offset)
+                .take(lim)
+                .map(|(_, _, _, _, v)| v)
+                .collect();
+            Ok(json!({ "items": items, "total": total }))
+        })
+        .await
+    }
+
+    pub async fn engine_library_set_protected(
+        &self,
+        kind: &str,
+        id: &str,
+        protected: bool,
+    ) -> Result<bool, ApiError> {
+        let k = kind.to_string();
+        let i = id.to_string();
+        self.run_db(move |c| {
+            let n = c
+                .execute(
+                    "UPDATE engine_library SET protected = ?1 WHERE kind = ?2 AND id = ?3",
+                    params![if protected { 1 } else { 0 }, k, i],
+                )
+                .map_err(db_err)?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn engine_library_set_kept(&self, id: &str, kept: bool) -> Result<bool, ApiError> {
+        let i = id.to_string();
+        self.run_db(move |c| {
+            let n = c
+                .execute(
+                    "UPDATE engine_library SET kept = ?1 WHERE kind = 'torrent' AND id = ?2",
+                    params![if kept { 1 } else { 0 }, i],
+                )
+                .map_err(db_err)?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn engine_library_set_state(
+        &self,
+        kind: &str,
+        id: &str,
+        state: &str,
+    ) -> Result<bool, ApiError> {
+        let k = kind.to_string();
+        let i = id.to_string();
+        let s = state.to_string();
+        self.run_db(move |c| {
+            let n = c
+                .execute(
+                    "UPDATE engine_library SET state = ?1 WHERE kind = ?2 AND id = ?3",
+                    params![s, k, i],
+                )
+                .map_err(db_err)?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn engine_library_hide(&self, kind: &str, id: &str) -> Result<bool, ApiError> {
+        let k = kind.to_string();
+        let i = id.to_string();
+        self.run_db(move |c| {
+            let n = c
+                .execute(
+                    "UPDATE engine_library SET hidden = 1 WHERE kind = ?1 AND id = ?2",
+                    params![k, i],
+                )
+                .map_err(db_err)?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn engine_library_delete(&self, kind: &str, id: &str) -> Result<bool, ApiError> {
+        let k = kind.to_string();
+        let i = id.to_string();
+        self.run_db(move |c| {
+            let _ = c.execute(
+                "DELETE FROM engine_library_files WHERE kind = ?1 AND job_id = ?2",
+                params![k, i],
+            );
+            let n = c
+                .execute(
+                    "DELETE FROM engine_library WHERE kind = ?1 AND id = ?2",
+                    params![k, i],
+                )
+                .map_err(db_err)?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    pub async fn engine_library_clear(&self, kind: &str) -> Result<usize, ApiError> {
+        let k = kind.to_string();
+        self.run_db(move |c| {
+            let _ = c.execute("DELETE FROM engine_library_files WHERE kind = ?1", params![k]);
+            c.execute("DELETE FROM engine_library WHERE kind = ?1", params![k])
+                .map_err(db_err)
+        })
+        .await
+    }
+
+    pub async fn engine_library_get_files(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<Vec<(i64, String, String, u64, Option<String>, Option<String>)>, ApiError> {
+        let k = kind.to_string();
+        let i = id.to_string();
+        self.run_db(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT file_index, path, name, size, media_url, segments_json
+                     FROM engine_library_files WHERE kind = ?1 AND job_id = ?2 ORDER BY file_index ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![k, i], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?.max(0) as u64,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .flatten()
+                .collect();
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn engine_library_get_item(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<(String, Option<String>, String, i64, bool, bool, i64)>, ApiError> {
+        let k = kind.to_string();
+        let i = id.to_string();
+        self.run_db(move |c| {
+            c.query_row(
+                "SELECT name, category, state, total_size, kept, hidden, added_at FROM engine_library WHERE kind = ?1 AND id = ?2",
+                params![k, i],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)? != 0,
+                        r.get::<_, i64>(5)? != 0,
+                        r.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(db_err)
+        })
+        .await
+    }
+
+    pub async fn engine_library_share_jobs(
+        &self,
+        kind: &str,
+    ) -> Result<Vec<(String, String, Option<String>, bool, bool, i64)>, ApiError> {
+        let k = kind.to_string();
+        self.run_db(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT id, name, category, client_added, hidden, added_at FROM engine_library WHERE kind = ?1 ORDER BY added_at DESC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![k], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get::<_, i64>(4)? != 0,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .flatten()
+                .collect();
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn engine_library_counts(&self) -> Result<(usize, usize, usize, i64), ApiError> {
+        self.run_db(|c| {
+            let usenet: i64 = c
+                .query_row("SELECT COUNT(*) FROM engine_library WHERE kind = 'usenet'", [], |r| r.get(0))
+                .unwrap_or(0);
+            let torrent: i64 = c
+                .query_row("SELECT COUNT(*) FROM engine_library WHERE kind = 'torrent'", [], |r| r.get(0))
+                .unwrap_or(0);
+            let kept: i64 = c
+                .query_row("SELECT COUNT(*) FROM engine_library WHERE kind = 'torrent' AND kept = 1", [], |r| r.get(0))
+                .unwrap_or(0);
+            let disk_bytes: i64 = c
+                .query_row("SELECT COALESCE(SUM(total_size), 0) FROM engine_library", [], |r| r.get(0))
+                .unwrap_or(0);
+            Ok((usenet as usize, torrent as usize, kept as usize, disk_bytes))
         })
         .await
     }

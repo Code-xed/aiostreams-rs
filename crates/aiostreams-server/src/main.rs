@@ -1,7 +1,11 @@
 mod auth_middleware;
+mod clients_api;
+mod jellyfin;
 mod logging;
+mod party;
 mod routes;
 mod state;
+mod webdav;
 
 use axum::extract::{OriginalUri, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -174,6 +178,10 @@ async fn main() -> anyhow::Result<()> {
         .nest("/blocklist", routes::extras::public_blocklist_router())
         .nest("/webdav", routes::extras::webdav_router())
         .nest("/party", routes::extras::party_router())
+        .nest("/jellyfin/p/{code}", jellyfin::router())
+        .nest("/jellyfin/u/{alias}", jellyfin::router())
+        .nest("/jellyfin/{uuid}/{encrypted_password}", jellyfin::router())
+        .nest("/jellyfin", jellyfin::router())
         .nest("/seanime", routes::extras::seanime_router())
         .route(
             "/{config}/configure",

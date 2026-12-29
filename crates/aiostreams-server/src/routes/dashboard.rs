@@ -143,16 +143,16 @@ pub fn router() -> Router<AppState> {
         )
         .route("/usenet/providers/test", post(usenet_test_provider))
         .route("/usenet/providers/{id}/speedtest", post(usenet_speedtest_provider))
-        .route("/usenet/library", post(usenet_library_add).delete(torrents_clear))
+        .route("/usenet/library", post(usenet_library_add).delete(usenet_library_clear))
         .route("/usenet/library/{hash}/files", get(usenet_library_files))
         .route("/usenet/library/{hash}", delete(usenet_library_delete))
-        .route("/torrents", get(torrents_overview).post(torrents_clear).delete(torrents_clear))
+        .route("/torrents", get(torrents_overview).post(torrents_add).delete(torrents_clear))
         .route("/torrents/live", get(torrents_live))
         .route("/torrents/activity", get(torrents_activity))
-        .route("/torrents/requeue", post(torrents_clear))
-        .route("/torrents/{hash}", get(torrents_item_not_found).delete(torrents_clear))
-        .route("/torrents/{hash}/keep", post(torrents_item_not_found))
-        .route("/torrents/{hash}/repair", post(torrents_item_not_found))
+        .route("/torrents/requeue", post(torrents_requeue))
+        .route("/torrents/{hash}", get(torrents_item_get).delete(torrents_item_delete))
+        .route("/torrents/{hash}/keep", post(torrents_item_keep))
+        .route("/torrents/{hash}/repair", post(torrents_item_repair))
         .route("/media-info", get(media_info_summary))
         .route("/media-info/live", get(media_info_live))
         .route("/media-info/live/stream", get(media_info_live_sse))
@@ -2227,21 +2227,66 @@ async fn arr_run_repairs(State(state): State<AppState>) -> Result<impl IntoRespo
 // Engine, Usenet, Torrents, Media Info, FUSE Shares
 // ============================================================================
 
-async fn engine_status() -> impl IntoResponse {
-    let off = json!({
-        "state": "off",
-        "route": { "ok": false, "failures": [] }
-    });
-    ApiResponse::ok(json!({
-        "program": { "running": false, "version": Value::Null, "pid": Value::Null },
-        "engines": { "usenet": off.clone(), "torrent": off },
-        "library": { "usenet": 0, "torrent": 0 },
-        "disk": { "usenetBytes": 0, "torrentBytes": 0 },
-    }))
+async fn engine_status(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let (usenet_cnt, torrent_cnt, _kept, disk_bytes) = state.db.engine_library_counts().await?;
+    let uptime_ms = (Utc::now() - state.started_at).num_milliseconds().max(0) as u64;
+    let route = json!({ "via": "direct" });
+    Ok(ApiResponse::ok(json!({
+        "program": {
+            "running": true,
+            "pid": std::process::id(),
+            "info": {
+                "version": aiostreams_core::constants::AIOSTREAMS_VERSION,
+                "uptimeMs": uptime_ms,
+            }
+        },
+        "engines": {
+            "usenet": { "state": "running", "route": route.clone() },
+            "torrent": { "state": "running", "route": route },
+        },
+        "library": { "usenet": usenet_cnt, "torrent": torrent_cnt },
+        "disk": { "usenetBytes": disk_bytes, "torrentBytes": 0 },
+    })))
 }
 
-async fn engine_library() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "items": [], "total": 0 }))
+#[derive(Debug, Deserialize)]
+struct EngineLibraryQuery {
+    kind: Option<String>,
+    states: Option<String>,
+    q: Option<String>,
+    sort: Option<String>,
+    dir: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn engine_library(
+    State(state): State<AppState>,
+    Query(q): Query<EngineLibraryQuery>,
+) -> Result<impl IntoResponse, ServerError> {
+    let states: Vec<String> = q
+        .states
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let res = state
+        .db
+        .engine_library_list(
+            q.kind,
+            states,
+            q.q,
+            q.sort,
+            q.dir,
+            q.limit.unwrap_or(50),
+            q.offset.unwrap_or(0),
+        )
+        .await?;
+    Ok(ApiResponse::ok(res))
 }
 
 async fn engine_library_stream() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -2253,36 +2298,113 @@ async fn engine_library_stream() -> Sse<impl Stream<Item = Result<Event, Infalli
     )
 }
 
-async fn engine_protect() -> Result<Response, ServerError> {
-    Err(ServerError(ApiError::with_message(
-        ErrorCode::NotFound,
-        "No such item in the library",
-    )))
+#[derive(Debug, Deserialize)]
+struct ProtectBody {
+    #[serde(rename = "protected")]
+    is_protected: Option<bool>,
 }
 
-async fn engine_archive() -> Result<Response, ServerError> {
-    Err(ServerError(ApiError::with_message(
-        ErrorCode::NotFound,
-        "No such item in the library",
-    )))
+async fn engine_protect(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+    Json(body): Json<ProtectBody>,
+) -> Result<impl IntoResponse, ServerError> {
+    let val = body.is_protected.unwrap_or(true);
+    let ok = state.db.engine_library_set_protected(&kind, &id, val).await?;
+    if !ok {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "No such item in the library",
+        )));
+    }
+    Ok(ApiResponse::ok(json!({ "protected": val })))
 }
 
-fn empty_usenet_live() -> Value {
+async fn engine_archive(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ServerError> {
+    let Some((name, _, _, _, _, _, _)) = state.db.engine_library_get_item(&kind, &id).await? else {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "No such item in the library",
+        )));
+    };
+    let encoded_name = urlencoding::encode(&name);
+    let url = format!("/api/v1/engine/archive/{kind}:{id}/{encoded_name}.tar");
+    Ok(ApiResponse::ok(json!({ "url": url, "filename": format!("{name}.tar") })))
+}
+
+async fn build_usenet_live(state: &AppState) -> Value {
+    use aiostreams_core::nntp::USENET_METRICS;
+    let (bps, peak_bps, articles_1m, errors_1m, bytes_1m) = USENET_METRICS.live_rates();
+    let raw_providers = state
+        .db
+        .get_kv_json("usenet", "providers")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!([]));
+    let providers: Vec<Value> = raw_providers
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let pid = p.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = p.get("name").and_then(|v| v.as_str()).map(str::to_string);
+            let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let max_conn = p.get("connections").and_then(|v| v.as_u64()).unwrap_or(10);
+            let key = if pid.is_empty() { host } else { pid.clone() };
+            let last_ok = USENET_METRICS.provider_last_ok_ms.get(&key).map(|v| *v.value());
+            let last_err = USENET_METRICS.provider_errors.get(&key).map(|v| v.value().clone());
+            let st = if !enabled {
+                "disabled"
+            } else if last_err.is_some() {
+                "offline"
+            } else {
+                "online"
+            };
+            json!({
+                "id": key,
+                "name": name,
+                "state": st,
+                "total": 0,
+                "idle": 0,
+                "acquired": 0,
+                "available": max_conn,
+                "max": max_conn,
+                "tripped": false,
+                "throttled": false,
+                "isBackup": p.get("isBackup").and_then(|v| v.as_bool()).unwrap_or(false),
+                "freeSlots": max_conn,
+                "throughput": 0,
+                "queued": 0,
+                "lastDialOkAt": last_ok,
+                "lastDialError": last_err.map(|msg| json!({ "at": Utc::now().timestamp_millis(), "kind": "connect", "message": msg })),
+            })
+        })
+        .collect();
+    let global_max: u64 = providers
+        .iter()
+        .filter_map(|p| p.get("max").and_then(|v| v.as_u64()))
+        .sum();
     json!({
         "live": {
             "activeStreams": 0,
-            "currentBytesPerSec": 0,
-            "peakBytesPerSec": 0,
-            "articlesLastMinute": 0,
-            "errorsLastMinute": 0,
+            "currentBytesPerSec": bps,
+            "peakBytesPerSec": peak_bps,
+            "articlesLastMinute": articles_1m,
+            "errorsLastMinute": errors_1m,
             "memoryHeld": 0,
-            "memoryBudget": 0,
-            "bytesLastMinute": 0,
+            "memoryBudget": 64 * 1024 * 1024,
+            "bytesLastMinute": bytes_1m,
         },
         "pool": {
-            "providers": [],
+            "providers": providers,
             "globalDownloadsInUse": 0,
-            "globalDownloadMax": 0,
+            "globalDownloadMax": global_max,
             "globalDownloadsOnWire": 0,
             "globalDownloadsWaiting": 0,
         },
@@ -2291,8 +2413,16 @@ fn empty_usenet_live() -> Value {
     })
 }
 
-async fn usenet_stats() -> impl IntoResponse {
-    let mut base = empty_usenet_live();
+async fn usenet_stats(State(state): State<AppState>) -> impl IntoResponse {
+    use aiostreams_core::nntp::USENET_METRICS;
+    let mut base = build_usenet_live(&state).await;
+    let articles = USENET_METRICS.total_articles.load(Ordering::Relaxed);
+    let bytes = USENET_METRICS.total_bytes.load(Ordering::Relaxed);
+    let errors = USENET_METRICS.total_errors.load(Ordering::Relaxed);
+    let missing = USENET_METRICS.total_missing.load(Ordering::Relaxed);
+    let lat_sum = USENET_METRICS.provider_latency_sum_ms.load(Ordering::Relaxed);
+    let lat_cnt = USENET_METRICS.provider_latency_count.load(Ordering::Relaxed);
+    let avg_ms = (lat_cnt > 0).then_some(lat_sum / lat_cnt.max(1));
     if let Some(obj) = base.as_object_mut() {
         obj.insert("window".to_string(), json!("24h"));
         obj.insert("generatedAt".to_string(), json!(Utc::now().timestamp_millis()));
@@ -2300,8 +2430,14 @@ async fn usenet_stats() -> impl IntoResponse {
         obj.insert(
             "totals".to_string(),
             json!({
-                "articles": 0, "bytes": 0, "errors": 0, "missing": 0,
-                "undecodable": 0, "avgLatencyMs": Value::Null, "avgArticleMs": 0, "avgBytesPerSec": 0
+                "articles": articles,
+                "bytes": bytes,
+                "errors": errors,
+                "missing": missing,
+                "undecodable": 0,
+                "avgLatencyMs": avg_ms,
+                "avgArticleMs": avg_ms.unwrap_or(0),
+                "avgBytesPerSec": 0
             }),
         );
         obj.insert("providers".to_string(), json!([]));
@@ -2312,15 +2448,16 @@ async fn usenet_stats() -> impl IntoResponse {
 }
 
 async fn usenet_reset() -> impl IntoResponse {
+    aiostreams_core::nntp::USENET_METRICS.reset();
     ApiResponse::ok(json!({ "reset": true }))
 }
 
-async fn usenet_live() -> impl IntoResponse {
-    ApiResponse::ok(empty_usenet_live())
+async fn usenet_live(State(state): State<AppState>) -> impl IntoResponse {
+    ApiResponse::ok(build_usenet_live(&state).await)
 }
 
-async fn usenet_live_sse() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let mut payload = empty_usenet_live();
+async fn usenet_live_sse(State(state): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let mut payload = build_usenet_live(&state).await;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("tickMs".to_string(), json!(1500));
     }
@@ -2365,61 +2502,384 @@ async fn usenet_put_providers(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ServerError> {
-    let providers = body.get("providers").cloned().unwrap_or_else(|| json!([]));
-    state.db.set_kv_json("usenet", "providers", providers).await?;
+    let prev = state
+        .db
+        .get_kv_json("usenet", "providers")
+        .await?
+        .unwrap_or_else(|| json!([]));
+    let prev_map: HashMap<String, String> = prev
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            let id = p.get("id").and_then(|v| v.as_str())?.to_string();
+            let pw = p.get("password").and_then(|v| v.as_str())?.to_string();
+            Some((id, pw))
+        })
+        .collect();
+    let incoming = body
+        .get("providers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let merged: Vec<Value> = incoming
+        .into_iter()
+        .map(|mut item| {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if item.get("password").and_then(|v| v.as_str()) == Some("__stored__") {
+                if let Some(old_pw) = prev_map.get(&id) {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("password".to_string(), json!(old_pw));
+                    }
+                }
+            }
+            item
+        })
+        .collect();
+    state
+        .db
+        .set_kv_json("usenet", "providers", Value::Array(merged))
+        .await?;
     usenet_get_providers(State(state)).await
 }
 
 async fn usenet_test_provider(Json(body): Json<Value>) -> impl IntoResponse {
-    let host = body.get("host").and_then(|v| v.as_str()).unwrap_or("");
-    let port = body.get("port").and_then(|v| v.as_u64()).unwrap_or(563);
-    if host.is_empty() {
-        return ApiResponse::ok(json!({ "ok": false, "error": "host is required" }));
-    }
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::TcpStream::connect((host, port as u16)),
-    )
-    .await
+    ApiResponse::ok(aiostreams_core::nntp::test_nntp_provider(&body).await)
+}
+
+async fn usenet_speedtest_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let raw = state
+        .db
+        .get_kv_json("usenet", "providers")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!([]));
+    if let Some(provider) = raw
+        .as_array()
+        .and_then(|arr| arr.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id.as_str())))
     {
-        Ok(Ok(_)) => ApiResponse::ok(json!({ "ok": true })),
-        Ok(Err(e)) => ApiResponse::ok(json!({ "ok": false, "error": e.to_string() })),
-        Err(_) => ApiResponse::ok(json!({ "ok": false, "error": "Connection timed out" })),
+        return ApiResponse::ok(aiostreams_core::nntp::test_nntp_provider(provider).await);
     }
+    ApiResponse::ok(json!({ "ok": false, "error": "Provider not found" }))
 }
 
-async fn usenet_speedtest_provider(Json(body): Json<Value>) -> impl IntoResponse {
-    usenet_test_provider(Json(body)).await
+async fn usenet_library_add(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ServerError> {
+    let urls = body
+        .get("urls")
+        .or_else(|| body.get("links"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let cat = body.get("category").and_then(|v| v.as_str());
+    let mut added = 0usize;
+    for line in urls.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(resp) = state
+            .http
+            .get(line)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(xml) = resp.text().await {
+                    if let Ok(parsed) = aiostreams_core::nntp::parse_nzb_xml(&xml) {
+                        let files: Vec<_> = parsed
+                            .files
+                            .into_iter()
+                            .map(|f| {
+                                let seg_json = serde_json::to_string(&f.segments).ok();
+                                (f.name.clone(), f.name, f.total_bytes, None, seg_json)
+                            })
+                            .collect();
+                        let rk = format!("nh1:{}", parsed.nzb_hash);
+                        state
+                            .db
+                            .engine_library_upsert(
+                                "usenet",
+                                &parsed.nzb_hash,
+                                &parsed.name,
+                                cat,
+                                "dashboard",
+                                "ready",
+                                None,
+                                Some(&rk),
+                                Some(line),
+                                None,
+                                false,
+                                false,
+                                false,
+                                parsed.total_bytes,
+                                files,
+                            )
+                            .await?;
+                        added += 1;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(xml) = body.get("nzb").and_then(|v| v.as_str()) {
+        if let Ok(parsed) = aiostreams_core::nntp::parse_nzb_xml(xml) {
+            let files: Vec<_> = parsed
+                .files
+                .into_iter()
+                .map(|f| {
+                    let seg_json = serde_json::to_string(&f.segments).ok();
+                    (f.name.clone(), f.name, f.total_bytes, None, seg_json)
+                })
+                .collect();
+            let rk = format!("nh1:{}", parsed.nzb_hash);
+            state
+                .db
+                .engine_library_upsert(
+                    "usenet",
+                    &parsed.nzb_hash,
+                    &parsed.name,
+                    cat,
+                    "dashboard",
+                    "ready",
+                    None,
+                    Some(&rk),
+                    None,
+                    None,
+                    false,
+                    false,
+                    false,
+                    parsed.total_bytes,
+                    files,
+                )
+                .await?;
+            added += 1;
+        }
+    }
+    Ok(ApiResponse::ok(json!({ "added": added })))
 }
 
-async fn usenet_library_add() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "added": false, "message": "Native Usenet downloader is disabled" }))
+async fn usenet_library_files(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    if state
+        .db
+        .engine_library_get_item("usenet", &hash)
+        .await?
+        .is_none()
+    {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "Usenet release not found",
+        )));
+    }
+    let files = state.db.engine_library_get_files("usenet", &hash).await?;
+    let list: Vec<Value> = files
+        .into_iter()
+        .map(|(idx, path, name, size, _, _)| {
+            json!({
+                "index": idx,
+                "path": path,
+                "name": name,
+                "size": size,
+            })
+        })
+        .collect();
+    Ok(ApiResponse::ok(json!({ "files": list })))
 }
 
-async fn usenet_library_files() -> Result<Response, ServerError> {
-    Err(ServerError(ApiError::with_message(
-        ErrorCode::NotFound,
-        "Usenet release not found",
-    )))
+async fn usenet_library_delete(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let deleted = state.db.engine_library_delete("usenet", &hash).await?;
+    Ok(ApiResponse::ok(json!({ "deleted": deleted })))
 }
 
-async fn usenet_library_delete() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "deleted": false }))
+async fn usenet_library_clear(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let removed = state.db.engine_library_clear("usenet").await?;
+    Ok(ApiResponse::ok(json!({ "removed": removed })))
 }
 
-async fn torrents_overview() -> impl IntoResponse {
-    ApiResponse::ok(json!({
-        "running": false,
+async fn torrents_overview(State(state): State<AppState>) -> Result<impl IntoResponse, ServerError> {
+    let (_, _, kept, _) = state.db.engine_library_counts().await?;
+    Ok(ApiResponse::ok(json!({
+        "enabled": true,
         "status": { "streams": 0, "downRate": 0, "upRate": 0 },
-        "torrents": [],
-    }))
+        "listenPort": 0,
+        "kept": kept,
+        "seeding": 0,
+    })))
 }
 
-async fn torrents_item_not_found() -> Result<Response, ServerError> {
-    Err(ServerError(ApiError::with_message(
-        ErrorCode::NotFound,
-        "Torrent not found",
-    )))
+async fn torrents_add(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ServerError> {
+    let links = body
+        .get("links")
+        .or_else(|| body.get("urls"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let cat = body.get("category").and_then(|v| v.as_str());
+    let mut added = 0usize;
+    for line in links.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((hash, dn)) = aiostreams_core::nntp::parse_magnet_uri(line) {
+            let name = dn.unwrap_or_else(|| hash.clone());
+            let rk = format!("btih:{hash}");
+            state
+                .db
+                .engine_library_upsert(
+                    "torrent",
+                    &hash,
+                    &name,
+                    cat,
+                    "dashboard",
+                    "ready",
+                    None,
+                    Some(&rk),
+                    None,
+                    Some(line),
+                    false,
+                    true,
+                    false,
+                    0,
+                    Vec::new(),
+                )
+                .await?;
+            added += 1;
+        } else if line.starts_with("http://") || line.starts_with("https://") {
+            if let Ok(resp) = state
+                .http
+                .get(line)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                if let Ok(bytes) = resp.bytes().await {
+                    if let Ok(parsed) = aiostreams_core::nntp::parse_torrent_bytes(&bytes) {
+                        let rk = format!("btih:{}", parsed.info_hash);
+                        let mag = format!("magnet:?xt=urn:btih:{}", parsed.info_hash);
+                        let files: Vec<_> = parsed
+                            .files
+                            .into_iter()
+                            .map(|f| (f.path, f.name, f.size, None, None))
+                            .collect();
+                        state
+                            .db
+                            .engine_library_upsert(
+                                "torrent",
+                                &parsed.info_hash,
+                                &parsed.name,
+                                cat,
+                                "dashboard",
+                                "ready",
+                                None,
+                                Some(&rk),
+                                Some(line),
+                                Some(&mag),
+                                parsed.is_private,
+                                true,
+                                false,
+                                parsed.total_bytes,
+                                files,
+                            )
+                            .await?;
+                        added += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(ApiResponse::ok(json!({ "added": added })))
+}
+
+async fn torrents_requeue(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ServerError> {
+    if let Some(hash) = body.get("hash").and_then(|v| v.as_str()) {
+        let _ = state.db.engine_library_set_state("torrent", hash, "queued").await?;
+    }
+    Ok(ApiResponse::ok(json!({ "requeued": true })))
+}
+
+async fn torrents_item_get(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let Some((name, category, st, sz, kept, hidden, added_at)) =
+        state.db.engine_library_get_item("torrent", &hash).await?
+    else {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "No torrent in the library has that hash",
+        )));
+    };
+    let files = state.db.engine_library_get_files("torrent", &hash).await?;
+    let f_vals: Vec<Value> = files
+        .into_iter()
+        .map(|(idx, path, fname, fsz, _, _)| {
+            json!({ "index": idx, "path": path, "name": fname, "size": fsz })
+        })
+        .collect();
+    Ok(ApiResponse::ok(json!({
+        "hash": hash,
+        "name": name,
+        "category": category,
+        "status": st,
+        "size": sz,
+        "kept": kept,
+        "hidden": hidden,
+        "addedAt": added_at,
+        "files": f_vals,
+    })))
+}
+
+async fn torrents_item_keep(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ServerError> {
+    let kept = body.get("kept").and_then(|v| v.as_bool()).unwrap_or(true);
+    let ok = state.db.engine_library_set_kept(&hash, kept).await?;
+    if !ok {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "No torrent in the library has that hash",
+        )));
+    }
+    Ok(ApiResponse::ok(json!({ "kept": kept })))
+}
+
+async fn torrents_item_repair(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let ok = state.db.engine_library_set_state("torrent", &hash, "ready").await?;
+    if !ok {
+        return Err(ServerError(ApiError::with_message(
+            ErrorCode::NotFound,
+            "No torrent in the library has that hash",
+        )));
+    }
+    Ok(ApiResponse::ok(json!({ "repaired": true })))
+}
+
+async fn torrents_item_delete(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let deleted = state.db.engine_library_delete("torrent", &hash).await?;
+    Ok(ApiResponse::ok(json!({ "deleted": deleted })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2603,13 +3063,20 @@ async fn media_info_run_probe(
     Ok(ApiResponse::ok(res))
 }
 
-async fn media_info_share() -> Response {
-    ServerError(ApiError::with_status(
-        ErrorCode::BadRequest,
-        409,
-        "Already sending, or this instance does not share media info",
-    ))
-    .into_response()
+async fn media_info_share(State(state): State<AppState>) -> Response {
+    if !aiostreams_core::community::start_share_stored(state.db.clone(), state.http.clone()) {
+        return ServerError(ApiError::with_status(
+            ErrorCode::BadRequest,
+            409,
+            "Already sending, or this instance does not share media info",
+        ))
+        .into_response();
+    }
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "success": true, "data": { "started": true } })),
+    )
+        .into_response()
 }
 
 async fn fuse_status() -> impl IntoResponse {

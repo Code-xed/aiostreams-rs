@@ -118,6 +118,17 @@ jobs:
           curl -fsS http://127.0.0.1:3001/seanime/extensions/test.json | grep -q '"id"'
           curl -fsS http://127.0.0.1:3001/builtins/gdrive/manifest.json | grep -q '"id"'
           curl -fsS http://127.0.0.1:3001/party/v1 | grep -q '"relay"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/webdav/)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -u admin:testpass123 -X PROPFIND http://127.0.0.1:3001/webdav/)" = "207"
+          curl -fsS 'http://127.0.0.1:3001/api/v1/sabnzbd/api?mode=version' | grep -q '"version"'
+          curl -fsS 'http://127.0.0.1:3001/api/v1/qbittorrent/api/v2/app/version' | grep -q 'v4.'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/engine/status | grep -q '"totals"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/engine/library | grep -q '"items"'
+          curl -fsS -b /tmp/cookies.txt http://127.0.0.1:3001/api/v1/dashboard/usenet/live | grep -q '"live"'
+          curl -fsS http://127.0.0.1:3001/jellyfin/System/Info/Public | grep -q '"StartupWizardCompleted":true'
+          curl -fsS http://127.0.0.1:3001/jellyfin/System/Ping | grep -q 'AIOStreams'
+          curl -fsS http://127.0.0.1:3001/jellyfin/QuickConnect/Enabled | grep -q 'true'
+          curl -fsS http://127.0.0.1:3001/api/v1/jellyfin/info | grep -q '"enabled":true'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/blocklist/export)" = "404"
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3001/api/v1/user/variants/evaluate -H 'Content-Type: application/json' -d '{}')" = "400"
           curl -fsS -b /tmp/cookies.txt -X POST http://127.0.0.1:3001/api/v1/dashboard/arr/repairs/run -H 'Content-Type: application/json' -d '{}' | grep -q '"checked"'

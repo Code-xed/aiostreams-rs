@@ -1,6 +1,6 @@
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -9,13 +9,12 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use aiostreams_core::auth::check_auth_token;
 use aiostreams_core::config::GLOBAL_CONFIG;
 use aiostreams_core::constants::AIOSTREAMS_VERSION;
 use aiostreams_core::crypto::{decrypt_string, encrypt_string};
 use aiostreams_core::dashboard_store::MAX_PROFILES_PER_OWNER;
 use aiostreams_core::proxy::{BuiltinProxy, ProxyStreamInput, StreamProxy};
-use aiostreams_core::{ApiError, ErrorCode, Permission, StreamProxyConfig, UserData};
+use aiostreams_core::{ApiError, ErrorCode, StreamProxyConfig, UserData};
 
 use crate::auth_middleware::{attach_session, parse_basic_auth, resolve_config_credentials};
 use crate::state::{ApiResponse, AppState, ServerError};
@@ -800,85 +799,24 @@ pub async fn user_health_checks_test(
 // Sabnzbd / qBittorrent / Usenet / Engine / Jellyfin / Blocklist / WebDAV / Party
 // ============================================================================
 
-#[derive(Debug, Deserialize)]
-struct SabQuery {
-    mode: Option<String>,
-    apikey: Option<String>,
-}
-
 pub fn sabnzbd_router() -> Router<AppState> {
-    Router::new()
-        .route("/", get(|| async { Redirect::temporary("/dashboard/engine/library") }))
-        .route("/api", get(sabnzbd_api).post(sabnzbd_api))
-}
-
-async fn sabnzbd_api(Query(q): Query<SabQuery>) -> impl IntoResponse {
-    let mode = q.mode.as_deref().unwrap_or("version");
-    if mode == "version" {
-        return (StatusCode::OK, Json(json!({ "version": "4.3.0" }))).into_response();
-    }
-    let check = check_auth_token(q.apikey.as_deref(), Some(Permission::Sabnzbd));
-    if let aiostreams_core::auth::AuthTokenCheck::Err { reason } = check {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "status": false, "error": reason }))).into_response();
-    }
-    match mode {
-        "queue" => (StatusCode::OK, Json(json!({ "queue": { "slots": [], "noofslots": 0, "status": "Idle" } }))).into_response(),
-        "history" => (StatusCode::OK, Json(json!({ "history": { "slots": [], "noofslots": 0 } }))).into_response(),
-        _ => (StatusCode::OK, Json(json!({ "status": true }))).into_response(),
-    }
+    crate::clients_api::sabnzbd_router()
 }
 
 pub fn qbittorrent_router() -> Router<AppState> {
-    Router::new()
-        .route("/api/v2/auth/login", post(|| async { (StatusCode::OK, "Ok.") }))
-        .route("/api/v2/app/version", get(|| async { (StatusCode::OK, format!("v{AIOSTREAMS_VERSION}")) }))
-        .route("/api/v2/app/webapiVersion", get(|| async { (StatusCode::OK, "2.9.3") }))
-        .route("/api/v2/torrents/info", get(|| async { Json(json!([])) }))
-        .route("/api/v2/torrents/categories", get(|| async { Json(json!({})) }))
+    crate::clients_api::qbittorrent_router()
 }
 
 pub fn jellyfin_api_router() -> Router<AppState> {
-    Router::new()
-        .route("/info", get(jellyfin_info))
-        .route("/quickconnect/pending", get(jellyfin_qc_pending))
-        .route("/quickconnect/approve", post(jellyfin_qc_approve))
-        .route("/api-keys/token", post(jellyfin_api_key))
-}
-
-async fn jellyfin_info() -> impl IntoResponse {
-    ApiResponse::ok(json!({
-        "enabled": GLOBAL_CONFIG.jellyfin_enabled,
-        "serverUrl": GLOBAL_CONFIG.jellyfin_url.clone().unwrap_or_default(),
-        "version": AIOSTREAMS_VERSION,
-        "maxVersions": 0,
-        "resolveOnOpen": "never",
-    }))
-}
-
-async fn jellyfin_qc_pending() -> Result<Response, ServerError> {
-    Err(ServerError(ApiError::with_message(
-        ErrorCode::NotFound,
-        "Jellyfin Quick Connect is not active on this server",
-    )))
-}
-
-async fn jellyfin_qc_approve() -> impl IntoResponse {
-    ApiResponse::ok(json!({ "approved": false }))
-}
-
-async fn jellyfin_api_key() -> Result<Response, ServerError> {
-    Err(ServerError(ApiError::with_message(
-        ErrorCode::Forbidden,
-        "Jellyfin backend is disabled",
-    )))
+    crate::jellyfin::api_router()
 }
 
 pub fn usenet_api_router() -> Router<AppState> {
-    Router::new().route("/status", get(|| async { ApiResponse::ok(json!({ "enabled": false })) }))
+    crate::clients_api::usenet_api_router()
 }
 
 pub fn engine_api_router() -> Router<AppState> {
-    Router::new().route("/status", get(|| async { ApiResponse::ok(json!({ "running": false })) }))
+    crate::clients_api::engine_api_router()
 }
 
 pub fn public_blocklist_router() -> Router<AppState> {
@@ -1028,25 +966,9 @@ async fn seanime_user_extension(
 }
 
 pub fn webdav_router() -> Router<AppState> {
-    Router::new().fallback(|| async {
-        (
-            StatusCode::NOT_IMPLEMENTED,
-            "WebDAV virtual filesystem is not enabled in this container",
-        )
-    })
+    crate::webdav::router()
 }
 
 pub fn party_router() -> Router<AppState> {
-    Router::new()
-        .route("/status", get(|| async { ApiResponse::ok(json!({ "enabled": true, "rooms": 0 })) }))
-        .route("/v1", get(|| async { Json(json!({ "v": 1, "relay": "disabled" })) }))
-        .route(
-            "/v1/parties",
-            get(|| async {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({ "error": "Sign in to this server first" })),
-                )
-            }),
-        )
+    crate::party::router()
 }

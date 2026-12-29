@@ -1020,9 +1020,14 @@ impl MediaInfoProber {
         })
     }
 
-    pub fn apply_to_streams(&self, streams: &mut [ParsedStream]) {
+    pub async fn apply_to_streams_with_community(
+        &self,
+        http: &reqwest::Client,
+        streams: &mut [ParsedStream],
+    ) {
         let mut eligible = 0u64;
         let mut filled_sources = Vec::new();
+        let mut missing_keys = Vec::new();
         for stream in streams.iter_mut() {
             let rk = stream.release_key.clone().or_else(|| {
                 stream
@@ -1039,9 +1044,67 @@ impl MediaInfoProber {
             if let Some((origin, record)) = self.lookup_cached(key, stream.filename.as_deref()) {
                 apply_record_to_stream(stream, &record, &origin);
                 filled_sources.push(origin);
+            } else if !missing_keys.contains(key) {
+                missing_keys.push(key.clone());
+            }
+        }
+        if !missing_keys.is_empty() && crate::community::community_media_info_lookups() {
+            let remote_rows = crate::community::lookup_keys(http, &missing_keys).await;
+            for stream in streams.iter_mut() {
+                if stream
+                    .parsed_file
+                    .as_ref()
+                    .and_then(|pf| pf.media_info_source.as_ref())
+                    .is_some()
+                {
+                    continue;
+                }
+                let rk = stream.release_key.clone().or_else(|| {
+                    stream
+                        .torrent
+                        .as_ref()
+                        .and_then(|t| t.info_hash.as_deref())
+                        .filter(|h| !h.is_empty())
+                        .map(|h| format!("btih:{}", h.to_ascii_lowercase()))
+                });
+                let Some(ref key) = rk else {
+                    continue;
+                };
+                let target_base = stream.filename.as_deref().map(base_filename);
+                if let Some((_, _, rec)) = remote_rows.iter().find(|(k, f, _)| {
+                    k == key
+                        && target_base
+                            .map(|tb| base_filename(f) == tb || f.is_empty())
+                            .unwrap_or(true)
+                }) {
+                    apply_record_to_stream(stream, rec, "remote");
+                    filled_sources.push("remote".to_string());
+                }
             }
         }
         self.note_lookup(eligible, &filled_sources);
+    }
+
+    pub fn record_backfill_file(
+        &self,
+        release_key: &str,
+        file: &str,
+        origin: &str,
+        size: Option<u64>,
+        record: Value,
+    ) {
+        self.insert_cache(release_key, file, origin, record.clone());
+        if let Some(db) = self.db.get().cloned() {
+            let rk = release_key.to_string();
+            let f = file.to_string();
+            let orig = origin.to_string();
+            let sz = size.map(|n| n as i64);
+            tokio::spawn(async move {
+                let _ = db
+                    .media_info_upsert_backfill(&rk, &f, &orig, sz, &record)
+                    .await;
+            });
+        }
     }
 
     pub fn record_stremthru_file(
@@ -1061,16 +1124,7 @@ impl MediaInfoProber {
             return;
         };
         let release_key = format!("btih:{}", info_hash.to_ascii_lowercase());
-        self.insert_cache(&release_key, file, "stremthru", record.clone());
-        if let Some(db) = self.db.get().cloned() {
-            let f = file.to_string();
-            let sz = size.map(|n| n as i64);
-            tokio::spawn(async move {
-                let _ = db
-                    .media_info_upsert_backfill(&release_key, &f, "stremthru", sz, &record)
-                    .await;
-            });
-        }
+        self.record_backfill_file(&release_key, file, "stremthru", size, record);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Option<String>> {
@@ -1377,6 +1431,25 @@ impl MediaInfoProber {
         let store_record = if outcome == "stored" {
             if let Some(ref rec) = info_json {
                 self.insert_cache(&release_key, &file, &origin, rec.clone());
+                if crate::community::sharing_enabled() {
+                    let rk_c = vec![release_key.clone()];
+                    let f_c = file.clone();
+                    let sz_c = req.size;
+                    let t_c = req.title.clone();
+                    let r_c = rec.clone();
+                    tokio::spawn(async move {
+                        let http = reqwest::Client::new();
+                        crate::community::contribute_probe(
+                            &http,
+                            &rk_c,
+                            &f_c,
+                            sz_c,
+                            t_c.as_deref(),
+                            &r_c,
+                        )
+                        .await;
+                    });
+                }
             }
             info_json.as_ref()
         } else {

@@ -283,7 +283,7 @@ impl AppConfig {
             user_analytics_enabled: env_bool("USER_ANALYTICS_ENABLED", true),
             system_lifecycle_enabled: env_bool("SYSTEM_LIFECYCLE_ENABLED", false),
             allow_app_reports: env_bool("ALLOW_APP_REPORTS", true),
-            jellyfin_enabled: env_bool("JELLYFIN_ENABLED", false),
+            jellyfin_enabled: env_bool("JELLYFIN_ENABLED", true),
             jellyfin_url: env_opt("JELLYFIN_URL").map(|s| s.trim_end_matches('/').to_string()),
             google_client_id: env_opt("GOOGLE_CLIENT_ID"),
             google_client_secret: env_opt("GOOGLE_CLIENT_SECRET"),

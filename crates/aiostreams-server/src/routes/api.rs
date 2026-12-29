@@ -216,7 +216,11 @@ async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, Serv
             "userAnalyticsEnabled": GLOBAL_CONFIG.user_analytics_enabled,
             "configSessionsEnabled": GLOBAL_CONFIG.config_sessions_enabled,
             "loggingSensitiveInfo": false,
-            "community": { "url": Value::Null },
+            "community": {
+                "url": aiostreams_core::community::community_url(),
+                "trust": aiostreams_core::community::community_trust(),
+                "listingToken": aiostreams_core::community::community_listing_token(),
+            },
             "oidc": {
                 "enabled": is_oidc_available(),
                 "buttonLabel": GLOBAL_CONFIG.oidc.button_label,
@@ -244,7 +248,7 @@ async fn status(State(state): State<AppState>) -> Result<impl IntoResponse, Serv
                     "apiKey": GLOBAL_CONFIG.tvdb_api_key.is_some(),
                 },
             },
-            "remuxdb": { "enabled": false },
+            "remuxdb": { "enabled": aiostreams_core::remuxdb::remuxdb_enabled() },
             "regexAccess": { "level": "all", "patterns": [], "urls": [] },
             "selSyncAccess": { "level": "trusted", "trustedUrls": [] },
             "variants": { "access": "all", "max": 10, "maxWork": 100 },
