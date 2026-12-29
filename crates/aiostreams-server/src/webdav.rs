@@ -24,8 +24,9 @@ pub fn webdav_enabled() -> bool {
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/", any(webdav_handler))
-        .route("/{*rest}", any(webdav_handler))
+        .route("/webdav", any(webdav_handler))
+        .route("/webdav/", any(webdav_handler))
+        .route("/webdav/{*rest}", any(webdav_handler))
 }
 
 fn unauthorized() -> Response {
@@ -498,8 +499,12 @@ async fn webdav_handler(
             .into_response();
     }
 
+    let rel_path = uri
+        .path()
+        .strip_prefix("/webdav")
+        .unwrap_or(uri.path());
     let mut segments = Vec::new();
-    for raw in uri.path().split('/') {
+    for raw in rel_path.split('/') {
         if raw.is_empty() {
             continue;
         }

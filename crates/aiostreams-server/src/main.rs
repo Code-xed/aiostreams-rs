@@ -176,7 +176,7 @@ async fn main() -> anyhow::Result<()> {
         .nest("/chilllink", routes::chilllink::router())
         .nest("/builtins", routes::builtins::router())
         .nest("/blocklist", routes::extras::public_blocklist_router())
-        .nest("/webdav", routes::extras::webdav_router())
+        .merge(routes::extras::webdav_router())
         .nest("/party", routes::extras::party_router())
         .nest("/jellyfin/p/{code}", jellyfin::router())
         .nest("/jellyfin/u/{alias}", jellyfin::router())
