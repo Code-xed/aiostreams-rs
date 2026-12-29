@@ -139,7 +139,6 @@ struct SyncPlayGroupEntry {
     id: String,
     name: String,
     scope_key: String,
-    owner_user_id: String,
     group: SyncGroup,
 }
 
@@ -147,7 +146,6 @@ struct SyncPlayGroupEntry {
 struct StreamMemo {
     streams: Vec<ParsedStream>,
     runtime_ms: f64,
-    title: String,
     created_at: i64,
 }
 
@@ -194,6 +192,8 @@ struct PlaylistRecord {
     created_at: String,
 }
 
+type ScopeSocketList = Vec<(String, mpsc::UnboundedSender<String>)>;
+
 #[derive(Default)]
 struct JellyfinStore {
     quick_connect: Mutex<HashMap<String, QuickConnectEntry>>,
@@ -201,7 +201,7 @@ struct JellyfinStore {
     sync_groups: Mutex<HashMap<String, SyncPlayGroupEntry>>,
     stream_memos: Mutex<HashMap<String, StreamMemo>>,
     items: Mutex<HashMap<String, CachedDescriptor>>,
-    scope_sockets: Mutex<HashMap<String, Vec<(String, mpsc::UnboundedSender<String>)>>>,
+    scope_sockets: Mutex<HashMap<String, ScopeSocketList>>,
     client_sockets: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<String>>>>,
 }
 
@@ -699,7 +699,7 @@ async fn resolve_context_required(
 }
 
 fn touch_session(user_id: &str, user_name: &str, scope_key: &str, client: &JfClientInfo) {
-    let sid = get_simple_text_hash(&format!("{user_id}:{}",&client.device_id))[..24].to_string();
+    let sid = get_simple_text_hash(&format!("{user_id}:{}", client.device_id))[..24].to_string();
     let now = Utc::now().to_rfc3339();
     if let Ok(mut map) = store().sessions.lock() {
         let entry = map.entry(sid.clone()).or_insert_with(|| SessionEntry {
@@ -887,8 +887,7 @@ fn auth_result_json(ctx: &JfContext) -> Value {
 
 fn encode_item_id(kind: &str, payload: &str) -> String {
     let raw = format!("{kind}:{payload}");
-    let h = get_simple_text_hash(&raw)[..32].to_string();
-    h
+    get_simple_text_hash(&raw)[..32].to_string()
 }
 
 fn cache_item(desc: CachedDescriptor) -> String {
@@ -1266,7 +1265,6 @@ async fn resolve_streams_memo(
     let memo = StreamMemo {
         streams,
         runtime_ms,
-        title: desc.name.clone(),
         created_at: now,
     };
     if let Ok(mut guard) = store().stream_memos.lock() {
@@ -3024,7 +3022,7 @@ async fn video_dispatch(
     let Some(stream) = picked else {
         return (StatusCode::NOT_FOUND, Json(json!({ "Message": "No playable stream" }))).into_response();
     };
-    let Some(ref target_url) = stream.url.as_ref().or(stream.external_url.as_ref()) else {
+    let Some(target_url) = stream.url.as_ref().or(stream.external_url.as_ref()) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "Message": "No playable stream" }))).into_response();
     };
     Redirect::temporary(target_url).into_response()
@@ -3866,7 +3864,6 @@ async fn syncplay_new(
             id: gid.clone(),
             name,
             scope_key: ctx.scope_key.clone(),
-            owner_user_id: ctx.user_id.clone(),
             group,
         };
         map.insert(gid, entry.clone());
@@ -3908,7 +3905,7 @@ async fn syncplay_join(
         Some(entry.clone())
     });
     if let Some(entry) = entry_opt {
-        for (mid, _) in &entry.group.members {
+        for mid in entry.group.members.keys() {
             if let Some((u, d)) = mid.split_once('|') {
                 push_ws_client(
                     u,

@@ -239,11 +239,11 @@ async fn list_children(
             if *hidden || (view == "completed" && !*client_added) {
                 continue;
             }
-            if let Some(ref c) = cat.as_deref().filter(|s| !s.is_empty()) {
-                if seen_cats.insert((*c).to_string()) {
+            if let Some(c) = cat.as_deref().filter(|s| !s.is_empty()) {
+                if seen_cats.insert(c.to_string()) {
                     children.push(DavNode {
                         href: encode_href(
-                            &[segments[0].clone(), view.to_string(), (*c).to_string()],
+                            &[segments[0].clone(), view.to_string(), c.to_string()],
                             true,
                         ),
                         is_dir: true,
