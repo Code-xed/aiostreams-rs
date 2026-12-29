@@ -308,8 +308,11 @@ fn verify_token(raw: &str) -> Option<TokenPayload> {
 }
 
 fn request_origin(headers: &HeaderMap) -> String {
-    if let Some(ref base) = GLOBAL_CONFIG.base_url {
-        return base.trim_end_matches('/').to_string();
+    if std::env::var("BASE_URL")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return GLOBAL_CONFIG.base_url.trim_end_matches('/').to_string();
     }
     let proto = headers
         .get("x-forwarded-proto")
