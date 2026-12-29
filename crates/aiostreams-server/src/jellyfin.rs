@@ -3591,7 +3591,6 @@ async fn media_segments(
     let parsed_id = IdParser::parse(&desc.stremio_id, &desc.media_type);
     let meta_svc = MetadataService::new(
         state.http.clone(),
-        None,
         ctx.user_data.tmdb_api_key.clone(),
         ctx.user_data.tmdb_access_token.clone(),
     );
