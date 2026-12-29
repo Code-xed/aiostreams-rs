@@ -71,6 +71,7 @@ jobs:
 
       - name: Smoke test running container (API + Web UI + Auth)
         run: |
+          set -x
           docker image inspect aiostreams-rs:ci-test --format '{{.Size}}'
           docker run -d --name aio-smoke -p 3000:3000 -e SECRET_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef aiostreams-rs:ci-test
           docker run -d --name aio-smoke-auth -p 3001:3000 \
