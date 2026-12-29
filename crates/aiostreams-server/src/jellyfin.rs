@@ -5,7 +5,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -13,16 +13,17 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use urlencoding::{decode as url_decode, encode as url_encode};
 
+use aiostreams_core::constants::AIOSTREAMS_VERSION;
 use aiostreams_core::crypto::{
-    decrypt_string, encrypt_string, from_url_safe_base64, generate_uuid, get_simple_text_hash,
-    hmac_sha256_hex, to_url_safe_base64,
+    encrypt_string, from_url_safe_base64, generate_uuid, get_simple_text_hash, hmac_sha256_hex,
+    to_url_safe_base64,
 };
 use aiostreams_core::models::{ManifestCatalog, Meta, MetaPreview, ParsedStream};
 use aiostreams_core::sync_group::{
     GroupEvent, GroupRequest, QueueItemInput, RepeatMode, ShuffleMode, SyncGroup,
 };
 use aiostreams_core::{
-    AioStreams, AioStreamsOptions, ApiError, ErrorCode, UserData, AIOSTREAMS_VERSION, GLOBAL_CONFIG,
+    AioStreams, AioStreamsOptions, ApiError, ErrorCode, UserData, GLOBAL_CONFIG,
 };
 
 use crate::auth_middleware::{parse_basic_auth, resolve_config_credentials};
@@ -3760,7 +3761,7 @@ fn emit_syncplay_events(entry: &SyncPlayGroupEntry, events: Vec<GroupEvent>) {
                     "EmittedAt": Utc::now().to_rfc3339(),
                 }),
             ),
-            GroupEvent::PlayQueue(snap) => (
+            GroupEvent::Queue(snap) => (
                 "SyncPlayGroupUpdate",
                 json!({
                     "GroupId": entry.id,
@@ -3777,52 +3778,16 @@ fn emit_syncplay_events(entry: &SyncPlayGroupEntry, events: Vec<GroupEvent>) {
                     }
                 }),
             ),
-            GroupEvent::StateUpdate => (
+            GroupEvent::State { state, reason } => (
                 "SyncPlayGroupUpdate",
                 json!({
                     "GroupId": entry.id,
                     "Type": "StateUpdate",
                     "Data": {
-                        "State": format!("{:?}", entry.group.state),
-                        "Reason": "Ready",
+                        "State": format!("{state:?}"),
+                        "Reason": reason,
                     }
                 }),
-            ),
-            GroupEvent::GroupJoined => (
-                "SyncPlayGroupUpdate",
-                json!({
-                    "GroupId": entry.id,
-                    "Type": "GroupJoined",
-                    "Data": group_info_dto(entry),
-                }),
-            ),
-            GroupEvent::GroupLeft => (
-                "SyncPlayGroupUpdate",
-                json!({
-                    "GroupId": entry.id,
-                    "Type": "GroupLeft",
-                    "Data": "",
-                }),
-            ),
-            GroupEvent::UserJoined(uid, name) => (
-                "SyncPlayGroupUpdate",
-                json!({
-                    "GroupId": entry.id,
-                    "Type": "UserJoined",
-                    "Data": { "UserId": uid, "UserName": name },
-                }),
-            ),
-            GroupEvent::UserLeft(uid) => (
-                "SyncPlayGroupUpdate",
-                json!({
-                    "GroupId": entry.id,
-                    "Type": "UserLeft",
-                    "Data": uid,
-                }),
-            ),
-            GroupEvent::GroupDoesNotExist => (
-                "SyncPlayGroupUpdate",
-                json!({ "GroupId": entry.id, "Type": "GroupDoesNotExist", "Data": "" }),
             ),
         };
         for member in &member_ids {
@@ -3897,7 +3862,20 @@ async fn syncplay_new(
         map.insert(gid, entry.clone());
         entry
     };
-    emit_syncplay_events(&made, vec![GroupEvent::GroupJoined]);
+    for member in &made.group.members {
+        if let Some((u, d)) = member.0.split_once('|') {
+            push_ws_client(
+                u,
+                d,
+                "SyncPlayGroupUpdate",
+                json!({
+                    "GroupId": made.id,
+                    "Type": "GroupJoined",
+                    "Data": group_info_dto(&made),
+                }),
+            );
+        }
+    }
     Json(group_info_dto(&made)).into_response()
 }
 
@@ -3920,7 +3898,20 @@ async fn syncplay_join(
         Some(entry.clone())
     });
     if let Some(entry) = entry_opt {
-        emit_syncplay_events(&entry, vec![GroupEvent::GroupJoined, GroupEvent::UserJoined(ctx.user_id, ctx.profile.name)]);
+        for (mid, _) in &entry.group.members {
+            if let Some((u, d)) = mid.split_once('|') {
+                push_ws_client(
+                    u,
+                    d,
+                    "SyncPlayGroupUpdate",
+                    json!({
+                        "GroupId": entry.id,
+                        "Type": "UserJoined",
+                        "Data": { "UserId": ctx.user_id, "UserName": ctx.profile.name },
+                    }),
+                );
+            }
+        }
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -3997,23 +3988,47 @@ async fn syncplay_action(
         .unwrap_or("")
         .to_string();
 
+    let now_ms = Utc::now().timestamp_millis() as f64;
+    if target == "Ping" {
+        let ping_ms = payload.get("Ping").and_then(|v| v.as_u64()).unwrap_or(0);
+        if let Ok(mut map) = store().sync_groups.lock() {
+            if let Some(entry) = map
+                .values_mut()
+                .find(|g| g.scope_key == ctx.scope_key && g.group.members.contains_key(&member_id))
+            {
+                entry.group.set_member_ping(&member_id, ping_ms);
+            }
+        }
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
     let req = match target.as_str() {
         "Play" | "Unpause" => GroupRequest::Unpause,
         "Pause" => GroupRequest::Pause,
-        "Seek" => GroupRequest::Seek { position_ms: pos_ms },
+        "Seek" => GroupRequest::Seek {
+            position_ms: pos_ms as f64,
+        },
         "Stop" => GroupRequest::Stop,
-        "Buffering" => GroupRequest::Buffering {
-            is_playing: payload.get("IsPlaying").and_then(|v| v.as_bool()).unwrap_or(false),
-            position_ms: pos_ms,
+        "Buffering" => GroupRequest::Buffer {
+            when: now_ms,
+            is_playing: payload
+                .get("IsPlaying")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            position_ms: pos_ms as f64,
             playlist_item_id: pl_id,
         },
         "Ready" => GroupRequest::Ready {
-            is_playing: payload.get("IsPlaying").and_then(|v| v.as_bool()).unwrap_or(true),
-            position_ms: pos_ms,
+            when: now_ms,
+            is_playing: payload
+                .get("IsPlaying")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            position_ms: pos_ms as f64,
             playlist_item_id: pl_id,
         },
         "SetNewQueue" => {
-            let queue = payload
+            let items = payload
                 .get("PlayingQueue")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -4027,17 +4042,18 @@ async fn syncplay_action(
                         .collect()
                 })
                 .unwrap_or_default();
-            GroupRequest::SetNewQueue {
-                playing_queue: queue,
-                playing_item_position: payload
+            GroupRequest::Play {
+                items,
+                index: payload
                     .get("PlayingItemPosition")
                     .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as isize,
-                start_position_ms: payload
+                    .unwrap_or(0)
+                    .max(0) as usize,
+                start_ms: payload
                     .get("StartPositionTicks")
                     .and_then(|v| v.as_i64())
-                    .map(|t| (t.max(0) / TICKS_PER_MS) as u64)
-                    .unwrap_or(0),
+                    .map(|t| (t.max(0) / TICKS_PER_MS) as f64)
+                    .unwrap_or(0.0),
             }
         }
         "SetPlaylistItem" => GroupRequest::SetPlaylistItem { playlist_item_id: pl_id },
@@ -4071,11 +4087,11 @@ async fn syncplay_action(
             };
             GroupRequest::SetShuffleMode { mode }
         }
-        "SetIgnoreWait" => GroupRequest::SetIgnoreWait {
-            ignore_wait: payload.get("IgnoreWait").and_then(|v| v.as_bool()).unwrap_or(false),
-        },
-        "Ping" => GroupRequest::Ping {
-            ping_ms: payload.get("Ping").and_then(|v| v.as_u64()).unwrap_or(0),
+        "SetIgnoreWait" => GroupRequest::IgnoreWait {
+            ignore_wait: payload
+                .get("IgnoreWait")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         },
         _ => {
             return (

@@ -56,7 +56,7 @@ async fn sabnzbd_api(
     }
 
     let owner = match check_auth_token(api_key, Some(Permission::Sabnzbd)) {
-        AuthTokenCheck::Ok { username } => Some(username),
+        AuthTokenCheck::Ok { username, .. } => Some(username),
         _ => None,
     };
 

@@ -202,6 +202,7 @@ fn new_playlist_item_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
+#[derive(Debug, Clone)]
 pub struct SyncGroup {
     pub state: GroupStateType,
     pub playlist: Vec<PlaylistItem>,

@@ -846,6 +846,8 @@ pub struct UserData {
     pub synced_included_stream_expression_urls: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_ranked_stream_expression_urls: Option<Vec<String>>,
+    #[serde(default, flatten)]
+    pub extra: HashMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
